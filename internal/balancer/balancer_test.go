@@ -262,7 +262,8 @@ func TestBanReplacesActiveNode(t *testing.T) {
 
 	b.connections().intN = func(int) int { return 0 }
 	b.ban(ctx, third, errors.New("overloaded"))
-	require.ElementsMatch(t, []*balancerConn{first, pinned, third}, b.connections().snapshot.Load().rpcCandidates)
+	require.Equal(t, []*balancerConn{pinned, third}, b.connections().snapshot.Load().spares)
+	require.Same(t, first, b.connections().Next())
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("late failure"))
 	require.Same(t, first, b.connections().Next())
@@ -271,6 +272,37 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
+}
+
+func TestBannedFallbackSharesLoadAndReplacesOnlyFailedNode(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New(config.WithBalancer(
+		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2),
+	)))
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3), ""))
+	s := b.connections()
+	s.intN = func(int) int { return 0 }
+	for _, cc := range s.All() {
+		b.ban(ctx, cc, errors.New("unavailable"))
+	}
+
+	require.Len(t, s.snapshot.Load().rpcCandidates, 2)
+	first, err := b.acquireConn(ctx)
+	require.NoError(t, err)
+	defer first.InFlight.Add(-1)
+	s.intN = func(n int) int { return n - 1 }
+	second := s.Next()
+	require.NotSame(t, first, second)
+	b.ban(ctx, second, errors.New("unavailable"))
+	third := s.Next()
+	require.NotSame(t, second, third)
+	require.NotSame(t, first, third)
+
+	s.intN = func(int) int { return 0 }
+	require.Same(t, first, s.Next(), "a live stream must not prevent recovery")
+	b.ban(ctx, second, errors.New("late failure"))
+	require.Same(t, first, s.Next())
 }
 
 func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
