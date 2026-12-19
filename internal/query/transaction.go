@@ -3,18 +3,21 @@ package query
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/result"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var (
@@ -26,8 +29,9 @@ type (
 	Transaction struct {
 		baseTx.LazyID
 
-		s          *Session
-		txSettings query.TransactionSettings
+		s               *Session
+		txSettings      query.TransactionSettings
+		commitTimestamp atomic.Pointer[query.VirtualTimestamp]
 
 		completed bool
 
@@ -36,16 +40,31 @@ type (
 	}
 )
 
+func (tx *Transaction) CommitTimestamp() *query.VirtualTimestamp {
+	return tx.commitTimestamp.Load()
+}
+
+func (tx *Transaction) onCommitTimestamp(timestamp *query.VirtualTimestamp) {
+	tx.commitTimestamp.Store(timestamp)
+}
+
 func begin(
 	ctx context.Context,
-	client Ydb_Query_V1.QueryServiceClient,
-	sessionID string,
+	s *Session,
 	txSettings query.TransactionSettings,
-) (txID string, _ error) {
-	response, err := client.BeginTransaction(ctx,
+) (txID string, finalErr error) {
+	onDone := gtrace.QueryOnSessionBeginTransaction(s.trace, &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.begin"),
+		s,
+	)
+	defer func() {
+		onDone(finalErr, txID)
+	}()
+
+	response, err := s.client.BeginTransaction(ctx,
 		&Ydb_Query.BeginTransactionRequest{
-			SessionId:  sessionID,
-			TxSettings: txSettings.ToQuerySettings(),
+			SessionId:  s.ID(),
+			TxSettings: txSettings.ToYdbQuerySettings(),
 		},
 	)
 	if err != nil {
@@ -60,8 +79,10 @@ func (tx *Transaction) UnLazy(ctx context.Context) error {
 		return nil
 	}
 
-	txID, err := begin(ctx, tx.s.client, tx.s.ID(), tx.txSettings)
+	txID, err := begin(ctx, tx.s, tx.txSettings)
 	if err != nil {
+		tx.s.onSessionErrorWithContext(ctx, err)
+
 		return xerrors.WithStackTrace(err)
 	}
 
@@ -78,9 +99,9 @@ func (tx *Transaction) QueryResultSet(
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	onDone := trace.QueryOnTxQueryResultSet(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxQueryResultSet(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).QueryResultSet"),
-		tx, q, txSettings.Label(),
+		tx, tx.s, q, txSettings.Label(), txSettings.TxControl().Commit(),
 	)
 	defer func() {
 		onDone(finalErr)
@@ -91,7 +112,9 @@ func (tx *Transaction) QueryResultSet(
 	}
 
 	resultOpts := []resultOption{
-		withTrace(tx.s.trace),
+		withStreamResultTrace(tx.s.trace),
+		withStreamResultCommitTimestampCallback(tx.onCommitTimestamp),
+		withIssuesHandler(txSettings.IssuesOpts()),
 		onTxMeta(func(txMeta *Ydb_Query.TransactionMeta) {
 			tx.SetTxID(txMeta.GetId())
 		}),
@@ -110,7 +133,7 @@ func (tx *Transaction) QueryResultSet(
 			}),
 		)
 	}
-	r, err := tx.s.execute(ctx, q, txSettings, resultOpts...)
+	r, err := tx.s.execute(ctx, q, txSettings, options.ResultSetsTypeOrdered, resultOpts...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -131,16 +154,18 @@ func (tx *Transaction) QueryRow(
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	onDone := trace.QueryOnTxQueryRow(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxQueryRow(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).QueryRow"),
-		tx, q, txSettings.Label(),
+		tx, tx.s, q, txSettings.Label(), txSettings.TxControl().Commit(),
 	)
 	defer func() {
 		onDone(finalErr)
 	}()
 
 	resultOpts := []resultOption{
-		withTrace(tx.s.trace),
+		withStreamResultTrace(tx.s.trace),
+		withStreamResultCommitTimestampCallback(tx.onCommitTimestamp),
+		withIssuesHandler(txSettings.IssuesOpts()),
 		onTxMeta(func(txMeta *Ydb_Query.TransactionMeta) {
 			tx.SetTxID(txMeta.GetId())
 		}),
@@ -159,7 +184,7 @@ func (tx *Transaction) QueryRow(
 			}),
 		)
 	}
-	r, err := tx.s.execute(ctx, q, txSettings, resultOpts...)
+	r, err := tx.s.execute(ctx, q, txSettings, options.ResultSetsTypeOrdered, resultOpts...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -179,13 +204,17 @@ func (tx *Transaction) SessionID() string {
 	return tx.s.ID()
 }
 
+func (tx *Transaction) NodeID() uint32 {
+	return tx.s.NodeID()
+}
+
 func (tx *Transaction) txControl() *baseTx.Control {
 	if tx.ID() != baseTx.LazyTxID {
 		return baseTx.NewControl(baseTx.WithTxID(tx.ID()))
 	}
 
 	return baseTx.NewControl(
-		tx.txSettings,
+		baseTx.BeginTx(tx.txSettings...),
 	)
 }
 
@@ -195,9 +224,9 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 		return xerrors.WithStackTrace(err)
 	}
 
-	onDone := trace.QueryOnTxExec(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxExec(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).Exec"),
-		tx.s, tx, q, txSettings.Label(),
+		tx.s, tx, q, txSettings.Label(), txSettings.TxControl().Commit(),
 	)
 	defer func() {
 		onDone(finalErr)
@@ -208,7 +237,9 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 	}
 
 	resultOpts := []resultOption{
-		withTrace(tx.s.trace),
+		withStreamResultTrace(tx.s.trace),
+		withStreamResultCommitTimestampCallback(tx.onCommitTimestamp),
+		withIssuesHandler(txSettings.IssuesOpts()),
 		onTxMeta(func(txMeta *Ydb_Query.TransactionMeta) {
 			tx.SetTxID(txMeta.GetId())
 		}),
@@ -229,7 +260,7 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 		)
 	}
 
-	r, err := tx.s.execute(ctx, q, txSettings, resultOpts...)
+	r, err := tx.s.execute(ctx, q, txSettings, options.ResultSetsTypeOrdered, resultOpts...)
 	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
@@ -246,20 +277,41 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 }
 
 func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettings, finalErr error) {
+	opts = tx.s.withDefaultExecuteOptions(opts...)
+	filteredOpts := make([]options.Execute, 0, len(opts))
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
 		}
 		if _, has := opt.(options.ExecuteNoTx); has {
+			// ExecuteNoTx options are normally not allowed on transactions.
+			// However, if the option is a TxControl and its value matches the
+			// transaction's TxControl settings used to begin the transaction,
+			// we allow it but filter it out (since we'll use tx.txControl() instead).
+			// TxControlOption is defined as type TxControlOption tx.Control
+			if txControlOpt, ok := opt.(*options.TxControlOption); ok {
+				providedControl := (*baseTx.Control)(txControlOpt)
+				// Compare against the original txSettings used to begin the transaction,
+				// not against the current txControl() which may use TxID
+				expectedControl := baseTx.NewControl(baseTx.BeginTx(tx.txSettings...))
+
+				if providedControl.Equal(expectedControl) {
+					// Matching TxControl - skip it and continue (don't add to filteredOpts)
+					continue
+				}
+			}
+
 			return nil, xerrors.WithStackTrace(
 				fmt.Errorf("%T: %w", opt, ErrOptionNotForTxExecute),
 			)
 		}
+		// Add non-ExecuteNoTx options to filtered list
+		filteredOpts = append(filteredOpts, opt)
 	}
 
 	return options.ExecuteSettings(append([]options.Execute{
 		options.WithTxControl(tx.txControl()),
-	}, opts...)...), nil
+	}, filteredOpts...)...), nil
 }
 
 func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Execute) (_ query.Result, finalErr error) {
@@ -268,9 +320,9 @@ func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Exec
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	onDone := trace.QueryOnTxQuery(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxQuery(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).Query"),
-		tx.s, tx, q, txSettings.Label(),
+		tx.s, tx, q, txSettings.Label(), txSettings.TxControl().Commit(),
 	)
 	defer func() {
 		onDone(finalErr)
@@ -281,7 +333,9 @@ func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Exec
 	}
 
 	resultOpts := []resultOption{
-		withTrace(tx.s.trace),
+		withStreamResultTrace(tx.s.trace),
+		withStreamResultCommitTimestampCallback(tx.onCommitTimestamp),
+		withIssuesHandler(txSettings.IssuesOpts()),
 		onTxMeta(func(txMeta *Ydb_Query.TransactionMeta) {
 			tx.SetTxID(txMeta.GetId())
 		}),
@@ -300,7 +354,7 @@ func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Exec
 			}),
 		)
 	}
-	r, err := tx.s.execute(ctx, q, txSettings, resultOpts...)
+	r, err := tx.s.execute(ctx, q, txSettings, options.ResultSetsTypeOrdered, resultOpts...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -308,24 +362,26 @@ func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Exec
 	return r, nil
 }
 
-func commitTx(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, sessionID, txID string) error {
-	_, err := client.CommitTransaction(ctx, &Ydb_Query.CommitTransactionRequest{
+func commitTx(
+	ctx context.Context, client Ydb_Query_V1.QueryServiceClient, sessionID, txID string,
+) (*Ydb_Query.CommitTransactionResponse, error) {
+	response, err := client.CommitTransaction(ctx, &Ydb_Query.CommitTransactionRequest{
 		SessionId: sessionID,
 		TxId:      txID,
 	})
 	if err != nil {
-		return xerrors.WithStackTrace(err)
+		return nil, xerrors.WithStackTrace(err)
 	}
 
-	return nil
+	return response, nil
 }
 
 func (tx *Transaction) CommitTx(ctx context.Context) (finalErr error) {
-	onDone := trace.QueryOnTxCommit(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxCommit(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).CommitTx"), tx.s, tx)
 	defer func() {
 		if finalErr != nil {
-			applyStatusByError(tx.s, finalErr)
+			tx.s.onSessionErrorWithContext(ctx, finalErr)
 		}
 		onDone(finalErr)
 	}()
@@ -348,9 +404,12 @@ func (tx *Transaction) CommitTx(ctx context.Context) (finalErr error) {
 		return err
 	}
 
-	err = commitTx(ctx, tx.s.client, tx.s.ID(), tx.ID())
+	response, err := commitTx(ctx, tx.s.client, tx.s.ID(), tx.ID())
 	if err != nil {
 		return xerrors.WithStackTrace(err)
+	}
+	if response.GetStatus() == Ydb.StatusIds_SUCCESS {
+		tx.onCommitTimestamp(querytimestamp.FromYDB(response.GetCommitTimestamp(), tx.s.databaseIdentity))
 	}
 
 	return nil
@@ -378,11 +437,11 @@ func (tx *Transaction) Rollback(ctx context.Context) (finalErr error) {
 		return nil
 	}
 
-	onDone := trace.QueryOnTxRollback(tx.s.trace, &ctx,
+	onDone := gtrace.QueryOnTxRollback(tx.s.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Transaction).Rollback"), tx.s, tx)
 	defer func() {
 		if finalErr != nil {
-			applyStatusByError(tx.s, finalErr)
+			tx.s.onSessionErrorWithContext(ctx, finalErr)
 		}
 		onDone(finalErr)
 	}()

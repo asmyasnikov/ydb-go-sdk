@@ -1,21 +1,25 @@
 package rawtopicwriter
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
 
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawydb"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-var errConcurencyReadDenied = xerrors.Wrap(errors.New("ydb: read from rawtopicwriter in parallel"))
+var errConcurrencyReadDenied = xerrors.Wrap(errors.New("ydb: read from rawtopicwriter in parallel"))
 
 type GrpcStream interface {
 	Send(messageNew *Ydb_Topic.StreamWriteMessage_FromClient) error
@@ -24,7 +28,7 @@ type GrpcStream interface {
 }
 
 type StreamWriter struct {
-	readCounter int32
+	readCounter atomic.Int32
 
 	sendCloseMtx sync.Mutex
 	Stream       GrpcStream
@@ -34,23 +38,29 @@ type StreamWriter struct {
 	readMessagesCount    int
 	writtenMessagesCount int
 	sessionID            string
+	LogContext           *context.Context
+	// PeerEndpoint is the endpoint this stream is connected to (for logging).
+	PeerEndpoint endpoint.Endpoint
 }
+
+// Endpoint returns the endpoint this stream is connected to (for logging).
+func (w *StreamWriter) Endpoint() endpoint.Endpoint { return w.PeerEndpoint }
 
 //nolint:funlen
 func (w *StreamWriter) Recv() (ServerMessage, error) {
-	readCnt := atomic.AddInt32(&w.readCounter, 1)
-	defer atomic.AddInt32(&w.readCounter, -1)
+	readCnt := w.readCounter.Add(1)
+	defer w.readCounter.Add(-1)
 
 	if readCnt != 1 {
-		return nil, xerrors.WithStackTrace(errConcurencyReadDenied)
+		return nil, xerrors.WithStackTrace(errConcurrencyReadDenied)
 	}
 
 	grpcMsg, sendErr := w.Stream.Recv()
 	w.readMessagesCount++
 	defer func() {
 		// defer needs for set good session id on first init response before trace the message
-		trace.TopicOnWriterReceiveGRPCMessage(
-			w.Tracer, w.InternalStreamID, w.sessionID, w.readMessagesCount, grpcMsg, sendErr,
+		gtrace.TopicOnWriterReceiveGRPCMessage(
+			w.Tracer, w.LogContext, w.InternalStreamID, w.sessionID, w.readMessagesCount, grpcMsg, sendErr,
 		)
 	}()
 	if sendErr != nil {
@@ -69,7 +79,9 @@ func (w *StreamWriter) Recv() (ServerMessage, error) {
 		return nil, err
 	}
 	if !meta.Status.IsSuccess() {
-		return nil, xerrors.WithStackTrace(fmt.Errorf("ydb: bad status from topic server: %v", meta.Status))
+		opErr := xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_StatusCode(meta.Status)))
+
+		return nil, xerrors.WithStackTrace(fmt.Errorf("ydb: bad status from topic server: %w", opErr))
 	}
 
 	switch v := grpcMsg.GetServerMessage().(type) {
@@ -139,7 +151,15 @@ func (w *StreamWriter) Send(rawMsg ClientMessage) (err error) {
 
 	err = w.Stream.Send(&protoMsg)
 	w.writtenMessagesCount++
-	trace.TopicOnWriterSentGRPCMessage(w.Tracer, w.InternalStreamID, w.sessionID, w.writtenMessagesCount, &protoMsg, err)
+	gtrace.TopicOnWriterSentGRPCMessage(
+		w.Tracer,
+		w.LogContext,
+		w.InternalStreamID,
+		w.sessionID,
+		w.writtenMessagesCount,
+		&protoMsg,
+		err,
+	)
 	if err != nil {
 		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: failed to send grpc message to writer stream: %w", err)))
 	}

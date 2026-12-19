@@ -5,8 +5,9 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/closer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/scanner"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xiter"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 type (
@@ -34,8 +35,10 @@ type (
 		closer.Closer
 	}
 	Row interface {
-		Scan(dst ...interface{}) error
+		Values() []value.Value
+
+		Scan(dst ...any) error
 		ScanNamed(dst ...scanner.NamedDestination) error
-		ScanStruct(dst interface{}, opts ...scanner.ScanStructOption) error
+		ScanStruct(dst any, opts ...scanner.ScanStructOption) error
 	}
 )

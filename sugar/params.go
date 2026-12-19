@@ -8,7 +8,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/bind"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 )
 
@@ -86,7 +86,7 @@ func parameterOptionsToDeclares(v []table.ParameterOption) string {
 }
 
 func namedArgsToDeclares(v []sql.NamedArg) (string, error) {
-	vv, err := bind.Params(func() (newArgs []interface{}) {
+	vv, err := bind.Params(func() (newArgs []any) {
 		for i := range v {
 			newArgs = append(newArgs, v[i])
 		}

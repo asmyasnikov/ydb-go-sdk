@@ -15,7 +15,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
 func TestBatcher_PushBatch(t *testing.T) {
@@ -373,7 +373,7 @@ func TestBatcher_PopFlushed(t *testing.T) {
 	}, xtest.StopAfter(time.Millisecond))
 }
 
-func TestBatcherConcurency(t *testing.T) {
+func TestBatcherConcurrency(t *testing.T) {
 	xtest.TestManyTimesWithName(t, "OneBatch", func(tb testing.TB) {
 		b := newBatcher()
 
@@ -395,7 +395,7 @@ func TestBatcherConcurency(t *testing.T) {
 		session := &topicreadercommon.PartitionSession{}
 
 		go func() {
-			for i := 0; i < count; i++ {
+			for i := range count {
 				_ = b.PushRawMessage(session, &rawtopicreader.StartPartitionSessionRequest{
 					CommittedOffset:  rawtopiccommon.NewOffset(int64(i)),
 					PartitionOffsets: rawtopiccommon.OffsetRange{},
@@ -406,7 +406,7 @@ func TestBatcherConcurency(t *testing.T) {
 		ctx, cancel := xcontext.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 
-		for i := 0; i < count; i++ {
+		for i := range count {
 			res, err := b.Pop(ctx, batcherGetOptions{MinCount: 1})
 			require.NoError(tb, err)
 			require.Equal(

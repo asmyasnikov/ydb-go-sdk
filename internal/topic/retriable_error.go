@@ -43,7 +43,7 @@ type PublicCheckRetryResult struct {
 var (
 	PublicRetryDecisionDefault = PublicCheckRetryResult{val: 0}
 	PublicRetryDecisionRetry   = PublicCheckRetryResult{val: 1}
-	PublicRetryDecisionStop    = PublicCheckRetryResult{val: 2} //nolint:gomnd
+	PublicRetryDecisionStop    = PublicCheckRetryResult{val: 2} //nolint:mnd
 )
 
 func CheckResetReconnectionCounters(lastTry, now time.Time, connectionTimeout time.Duration) bool {
@@ -69,7 +69,7 @@ func RetryDecision(checkErr error, settings RetrySettings, retriesDuration time.
 	}
 
 	// eof is retriable for topic
-	if errors.Is(checkErr, io.EOF) && xerrors.RetryableError(checkErr) == nil {
+	if xerrors.Is(checkErr, io.EOF) && xerrors.RetryableError(checkErr) == nil {
 		checkErr = xerrors.Retryable(checkErr, xerrors.WithName("TopicEOF"))
 	}
 

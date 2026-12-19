@@ -1,75 +1,107 @@
 package query
 
 import (
-	"errors"
+	"io"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
+	"go.uber.org/mock/gomock"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/scanner"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 )
 
-type testScanner struct {
-	err error
-}
-
-func (s testScanner) Scan(dst ...interface{}) error {
-	return s.err
-}
-
-func (s testScanner) ScanNamed(dst ...scanner.NamedDestination) error {
-	return s.err
-}
-
-func (s testScanner) ScanStruct(dst interface{}, opts ...scanner.ScanStructOption) error {
-	return s.err
-}
-
 func TestRowScan(t *testing.T) {
-	expErr := errors.New("test error")
-	row := Row{
-		indexedScanner: testScanner{err: expErr},
-		namedScanner:   testScanner{err: expErr},
-		structScanner:  testScanner{err: expErr},
-	}
+	row := newDecodedRow([]*Ydb.Column{{Name: "id"}}, []value.Value{value.Int32Value(42)})
 	for _, tt := range []struct {
-		name      string
-		scan      func() error
-		expErrStr string
+		name    string
+		method  string
+		context string
+		scan    func() error
 	}{
 		{
-			name: "indexed scan",
+			name:    "indexed scan",
+			method:  "Scan",
+			context: "scan error on column index 0",
 			scan: func() error {
-				return row.Scan()
+				return row.Scan(new(bool))
 			},
-			expErrStr: "test error at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.Row.Scan(row.go:39)` at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.TestRowScan.func1(row_test.go:46)`", //nolint:lll
 		},
 		{
-			name: "named scan",
+			name:    "named scan",
+			method:  "ScanNamed",
+			context: "scan error on column name 'id'",
 			scan: func() error {
-				return row.ScanNamed()
+				return row.ScanNamed(scanner.NamedRef("id", new(bool)))
 			},
-			expErrStr: "test error at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.Row.ScanNamed(row.go:51)` at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.TestRowScan.func2(row_test.go:53)`", //nolint:lll
 		},
 		{
-			name: "struct scan",
+			name:    "struct scan",
+			method:  "ScanStruct",
+			context: "scan error on struct field name 'id'",
 			scan: func() error {
-				return row.ScanStruct(nil)
+				return row.ScanStruct(&struct {
+					ID bool `sql:"id"`
+				}{})
 			},
-			expErrStr: "test error at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.Row.ScanStruct(row.go:63)` at `github.com/ydb-platform/ydb-go-sdk/v3/internal/query.TestRowScan.func3(row_test.go:60)`", //nolint:lll
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			err := tt.scan()
 			require.Error(t, err)
-			require.ErrorIs(t, err, expErr)
-			require.Equal(t, tt.expErrStr, err.Error())
+			require.ErrorIs(t, err, value.ErrCannotCast)
+			require.ErrorContains(t, err, tt.context)
+			require.ErrorContains(t, err, "cast failed 'Int32(42)' to '*bool' destination")
+			require.ErrorContains(t, err, "github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Row)."+tt.method+"(")
+			require.ErrorContains(t, err, "github.com/ydb-platform/ydb-go-sdk/v3/internal/query.TestRowScan.func")
 		})
 	}
 }
+
+func TestRowNamedScanAllocations(t *testing.T) {
+	columns := []*Ydb.Column{{Name: "id", Type: types.Int32.ToYDB()}}
+	values := []value.Value{value.Int32Value(42)}
+	pb := value.ToYDB(value.TupleValue(values...)).GetValue()
+	for _, tt := range []struct {
+		name string
+		row  func() *Row
+	}{
+		{name: "protobuf", row: func() *Row { return NewRow(columns, pb) }},
+		{name: "decoded", row: func() *Row { return newDecodedRow(columns, values) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got int32
+			destinations := []scanner.NamedDestination{scanner.NamedRef("id", &got)}
+			allocations := testing.AllocsPerRun(100, func() {
+				benchmarkRow = tt.row()
+				if err := benchmarkRow.ScanNamed(destinations...); err != nil {
+					t.Fatal(err)
+				}
+			})
+			require.Equal(t, int32(42), got)
+			if allocations > 1 {
+				t.Fatalf("row construction and named scan allocate %.0f times, want at most 1", allocations)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodedRow(b *testing.B) {
+	columns := []*Ydb.Column{{Name: "id"}}
+	values := []value.Value{value.Int32Value(42)}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		benchmarkRow = newDecodedRow(columns, values)
+	}
+}
+
+var benchmarkRow *Row
 
 func generateData(count int) []*Row {
 	columns := []*Ydb.Column{{
@@ -107,7 +139,7 @@ func generateData(count int) []*Row {
 		},
 	}}
 	rows := make([]*Row, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		rows[i] = NewRow(columns, &Ydb.Value{
 			Items: []*Ydb.Value{{
 				Value: &Ydb.Value_Uint64Value{
@@ -177,5 +209,205 @@ func BenchmarkScanner(b *testing.B) {
 				b.Error(err)
 			}
 		}
+	})
+}
+
+func TestReadRow(t *testing.T) {
+	t.Run("HappyWay", func(t *testing.T) {
+		ctx := t.Context()
+		ctrl := gomock.NewController(t)
+
+		stream := newExecuteQueryStreamMock(ctrl)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status: Ydb.StatusIds_SUCCESS,
+			TxMeta: &Ydb_Query.TransactionMeta{
+				Id: "456",
+			},
+			ResultSetIndex: 0,
+			ResultSet: &Ydb.ResultSet{
+				Columns: []*Ydb.Column{
+					{
+						Name: "a",
+						Type: &Ydb.Type{
+							Type: &Ydb.Type_TypeId{
+								TypeId: Ydb.Type_UINT64,
+							},
+						},
+					},
+				},
+				Rows: []*Ydb.Value{
+					{
+						Items: []*Ydb.Value{{
+							Value: &Ydb.Value_Uint64Value{
+								Uint64Value: 42,
+							},
+						}},
+					},
+				},
+			},
+		}, nil)
+		stream.EXPECT().Recv().Return(nil, io.EOF)
+
+		client := NewMockQueryServiceClient(ctrl)
+		client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
+
+		r, err := execute(ctx, "123", client, "", options.ExecuteSettings(), options.ResultSetsTypeConcurrent)
+		require.NoError(t, err)
+
+		row, err := readRow(ctx, r)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+	})
+
+	t.Run("MoreThanOneRow", func(t *testing.T) {
+		ctx := t.Context()
+		ctrl := gomock.NewController(t)
+
+		stream := newExecuteQueryStreamMock(ctrl)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status: Ydb.StatusIds_SUCCESS,
+			TxMeta: &Ydb_Query.TransactionMeta{
+				Id: "456",
+			},
+			ResultSetIndex: 0,
+			ResultSet: &Ydb.ResultSet{
+				Columns: []*Ydb.Column{
+					{
+						Name: "a",
+						Type: &Ydb.Type{
+							Type: &Ydb.Type_TypeId{
+								TypeId: Ydb.Type_UINT64,
+							},
+						},
+					},
+				},
+				Rows: []*Ydb.Value{
+					{
+						Items: []*Ydb.Value{{
+							Value: &Ydb.Value_Uint64Value{
+								Uint64Value: 42,
+							},
+						}},
+					},
+					{
+						Items: []*Ydb.Value{{
+							Value: &Ydb.Value_Uint64Value{
+								Uint64Value: 43,
+							},
+						}},
+					},
+				},
+			},
+		}, nil)
+		stream.EXPECT().Recv().Return(nil, io.EOF)
+
+		client := NewMockQueryServiceClient(ctrl)
+		client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
+
+		r, err := execute(ctx, "123", client, "", options.ExecuteSettings(), options.ResultSetsTypeConcurrent)
+		require.NoError(t, err)
+
+		_, err = readRow(ctx, r)
+		require.ErrorIs(t, err, ErrMoreThanOneRow)
+	})
+
+	t.Run("NoRows", func(t *testing.T) {
+		ctx := t.Context()
+		ctrl := gomock.NewController(t)
+
+		stream := newExecuteQueryStreamMock(ctrl)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status: Ydb.StatusIds_SUCCESS,
+			TxMeta: &Ydb_Query.TransactionMeta{
+				Id: "456",
+			},
+			ResultSetIndex: 0,
+			ResultSet: &Ydb.ResultSet{
+				Columns: []*Ydb.Column{
+					{
+						Name: "a",
+						Type: &Ydb.Type{
+							Type: &Ydb.Type_TypeId{
+								TypeId: Ydb.Type_UINT64,
+							},
+						},
+					},
+				},
+				Rows: []*Ydb.Value{},
+			},
+		}, nil)
+		stream.EXPECT().Recv().Return(nil, io.EOF)
+
+		client := NewMockQueryServiceClient(ctrl)
+		client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
+
+		r, err := execute(ctx, "123", client, "", options.ExecuteSettings(), options.ResultSetsTypeConcurrent)
+		require.NoError(t, err)
+
+		_, err = readRow(ctx, r)
+		require.ErrorIs(t, err, ErrNoRows)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("MoreThanOneResultSet", func(t *testing.T) {
+		ctx := t.Context()
+		ctrl := gomock.NewController(t)
+
+		stream := newExecuteQueryStreamMock(ctrl)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status: Ydb.StatusIds_SUCCESS,
+			TxMeta: &Ydb_Query.TransactionMeta{
+				Id: "456",
+			},
+			ResultSetIndex: 0,
+			ResultSet: &Ydb.ResultSet{
+				Columns: []*Ydb.Column{
+					{
+						Name: "a",
+						Type: &Ydb.Type{
+							Type: &Ydb.Type_TypeId{
+								TypeId: Ydb.Type_UINT64,
+							},
+						},
+					},
+				},
+				Rows: []*Ydb.Value{
+					{
+						Items: []*Ydb.Value{{
+							Value: &Ydb.Value_Uint64Value{
+								Uint64Value: 42,
+							},
+						}},
+					},
+				},
+			},
+		}, nil)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status:         Ydb.StatusIds_SUCCESS,
+			ResultSetIndex: 1,
+			ResultSet: &Ydb.ResultSet{
+				Columns: []*Ydb.Column{
+					{
+						Name: "b",
+						Type: &Ydb.Type{
+							Type: &Ydb.Type_TypeId{
+								TypeId: Ydb.Type_UTF8,
+							},
+						},
+					},
+				},
+				Rows: []*Ydb.Value{},
+			},
+		}, nil)
+		stream.EXPECT().Recv().Return(nil, io.EOF)
+
+		client := NewMockQueryServiceClient(ctrl)
+		client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
+
+		r, err := execute(ctx, "123", client, "", options.ExecuteSettings(), options.ResultSetsTypeConcurrent)
+		require.NoError(t, err)
+
+		_, err = readRow(ctx, r)
+		require.ErrorIs(t, err, ErrMoreThanOneResultSet)
 	})
 }

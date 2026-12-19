@@ -14,12 +14,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topictypes"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 const (
@@ -184,6 +184,17 @@ func createFeedAndReader(
 	opts ...topicoptions.ReaderOption,
 ) (*ydb.Driver, *topicreader.Reader) {
 	db := connect(t)
+	createCDCFeed(ctx, t, db)
+	reader := createFeedReader(t, db, opts...)
+	return db, reader
+}
+
+func createFeedAndReaderForDB(
+	ctx context.Context,
+	t *testing.T,
+	db *ydb.Driver,
+	opts ...topicoptions.ReaderOption,
+) (*ydb.Driver, *topicreader.Reader) {
 	createCDCFeed(ctx, t, db)
 	reader := createFeedReader(t, db, opts...)
 	return db, reader

@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"math/big"
 	"reflect"
 	"testing"
 	"time"
@@ -9,13 +10,15 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/decimal"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestFieldName(t *testing.T) {
 	for _, tt := range []struct {
 		name string
-		in   interface{}
+		in   any
 		out  string
 	}{
 		{
@@ -40,8 +43,8 @@ func TestFieldName(t *testing.T) {
 }
 
 func TestStruct(t *testing.T) {
-	newScannerData := func(mapping map[*Ydb.Column]*Ydb.Value) *data {
-		data := &data{
+	newScannerData := func(mapping map[*Ydb.Column]*Ydb.Value) *Data {
+		data := &Data{
 			columns: make([]*Ydb.Column, 0, len(mapping)),
 			values:  make([]*Ydb.Value, 0, len(mapping)),
 		}
@@ -53,7 +56,7 @@ func TestStruct(t *testing.T) {
 		return data
 	}
 
-	type scanData struct { //nolint:maligned
+	type scanData struct {
 		Utf8String    string
 		Utf8Bytes     []byte
 		StringString  string
@@ -484,7 +487,7 @@ func TestStruct(t *testing.T) {
 }
 
 func TestStructNotAPointer(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "a",
@@ -512,7 +515,7 @@ func TestStructNotAPointer(t *testing.T) {
 }
 
 func TestStructNotAPointerToStruct(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "a",
@@ -537,7 +540,7 @@ func TestStructNotAPointerToStruct(t *testing.T) {
 }
 
 func TestStructCastFailed(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -564,7 +567,7 @@ func TestStructCastFailed(t *testing.T) {
 }
 
 func TestStructCastFailedErrMsg(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -591,7 +594,7 @@ func TestStructCastFailedErrMsg(t *testing.T) {
 }
 
 func TestStructNotFoundColumns(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "a",
@@ -619,7 +622,7 @@ func TestStructNotFoundColumns(t *testing.T) {
 }
 
 func TestStructSkippedColumns(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -650,7 +653,7 @@ func TestStructSkippedColumns(t *testing.T) {
 }
 
 func TestStructWithAllowMissingColumnsFromSelect(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -684,7 +687,7 @@ func TestStructWithAllowMissingColumnsFromSelect(t *testing.T) {
 }
 
 func TestStructNotFoundFields(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -737,7 +740,7 @@ func TestStructNotFoundFields(t *testing.T) {
 }
 
 func TestStructWithAllowMissingFieldsInStruct(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -793,7 +796,7 @@ func TestStructWithAllowMissingFieldsInStruct(t *testing.T) {
 }
 
 func TestStructWithTagName(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "A",
@@ -853,7 +856,7 @@ func TestStructWithTagName(t *testing.T) {
 }
 
 func TestScannerStructOrdering(t *testing.T) {
-	scanner := Struct(Data(
+	scanner := Struct(NewData(
 		[]*Ydb.Column{
 			{
 				Name: "B",
@@ -908,4 +911,146 @@ func TestScannerStructOrdering(t *testing.T) {
 	require.Equal(t, "A", row.A)
 	require.Equal(t, "B", row.B)
 	require.Equal(t, "C", row.C)
+}
+
+func TestScannerDecimal(t *testing.T) {
+	scanner := Struct(NewData(
+		[]*Ydb.Column{
+			{
+				Name: "A",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_DecimalType{
+						DecimalType: &Ydb.DecimalType{Scale: 9, Precision: 22},
+					},
+				},
+			},
+		},
+		[]*Ydb.Value{
+			{
+				Value: &Ydb.Value_Low_128{
+					Low_128: 10200000000,
+				},
+			},
+		},
+	))
+	var row struct {
+		A types.Decimal
+	}
+	expected := types.Decimal{Bytes: decimal.BigIntToByte(big.NewInt(10200000000), 22), Precision: 22, Scale: 9}
+	err := scanner.ScanStruct(&row)
+	require.NoError(t, err)
+	require.Equal(t, expected, row.A)
+}
+
+func TestScannerDecimalNegative(t *testing.T) {
+	scanner := Struct(NewData(
+		[]*Ydb.Column{
+			{
+				Name: "A",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_DecimalType{
+						DecimalType: &Ydb.DecimalType{Scale: 9, Precision: 22},
+					},
+				},
+			},
+		},
+		[]*Ydb.Value{
+			{
+				Value: &Ydb.Value_Low_128{
+					Low_128: 18446744071704551616,
+				},
+				High_128: 0xffffffffffffffff,
+			},
+		},
+	))
+	var row struct {
+		A types.Decimal
+	}
+	expected := types.Decimal{Bytes: decimal.BigIntToByte(big.NewInt(-2005000000), 22), Precision: 22, Scale: 9}
+	err := scanner.ScanStruct(&row)
+	require.NoError(t, err)
+	require.Equal(t, expected, row.A)
+}
+
+func TestScannerDecimalBigDecimal(t *testing.T) {
+	scanner := Struct(NewData(
+		[]*Ydb.Column{
+			{
+				Name: "A",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_DecimalType{
+						DecimalType: &Ydb.DecimalType{Scale: 9, Precision: 22},
+					},
+				},
+			},
+		},
+		[]*Ydb.Value{
+			{
+				// val: 1844674407370955.1615
+				Value: &Ydb.Value_Low_128{
+					Low_128: 3136633892082024448,
+				},
+				High_128: 5421010862427522,
+			},
+		},
+	))
+	var row struct {
+		A types.Decimal
+	}
+	expectedVal := decimal.Decimal{
+		Bytes:     [16]byte{0, 19, 66, 97, 114, 199, 77, 130, 43, 135, 143, 232, 0, 0, 0, 0},
+		Precision: 22, Scale: 9,
+	}
+	err := scanner.ScanStruct(&row)
+	require.NoError(t, err)
+	require.Equal(t, expectedVal, row.A)
+}
+
+func TestStructUnexportedField(t *testing.T) {
+	scanner := Struct(NewData(
+		[]*Ydb.Column{
+			{
+				Name: "a",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_TypeId{
+						TypeId: Ydb.Type_UTF8,
+					},
+				},
+			},
+			{
+				Name: "b",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_TypeId{
+						TypeId: Ydb.Type_UTF8,
+					},
+				},
+			},
+		},
+		[]*Ydb.Value{
+			{
+				Value: &Ydb.Value_TextValue{
+					TextValue: "A",
+				},
+			},
+			{
+				Value: &Ydb.Value_TextValue{
+					TextValue: "B",
+				},
+			},
+		},
+	))
+	var row struct {
+		A string `sql:"a"`
+		b string
+	}
+	require.NotPanics(t, func() {
+		err := scanner.ScanStruct(&row)
+		require.ErrorIs(t, err, ErrFieldsNotFoundInStruct)
+	})
+	require.NotPanics(t, func() {
+		err := scanner.ScanStruct(&row, WithAllowMissingFieldsInStruct())
+		require.NoError(t, err)
+	})
+	require.Equal(t, "A", row.A)
+	require.Empty(t, row.b)
 }

@@ -24,7 +24,7 @@ type PublicBatch struct {
 }
 
 func NewBatch(session *PartitionSession, messages []*PublicMessage) (*PublicBatch, error) {
-	for i := 0; i < len(messages); i++ {
+	for i := range messages {
 		msg := messages[i]
 
 		if msg.commitRange.PartitionSession == nil {
@@ -59,7 +59,7 @@ func NewBatch(session *PartitionSession, messages []*PublicMessage) (*PublicBatc
 }
 
 func NewBatchFromStream(
-	decoders DecoderMap,
+	decoders *MultiDecoder,
 	session *PartitionSession,
 	sb rawtopicreader.Batch, //nolint:gocritic
 ) (*PublicBatch, error) {
@@ -218,6 +218,15 @@ func BatchCutMessages(b *PublicBatch, count int) (head, rest *PublicBatch) {
 
 func BatchIsEmpty(b *PublicBatch) bool {
 	return b == nil || len(b.Messages) == 0
+}
+
+// BatchMetricSnapshot captures the topic and size before the queue can hand the batch to the application.
+func BatchMetricSnapshot(b *PublicBatch, enabled bool) (topic string, count int) {
+	if !enabled || BatchIsEmpty(b) {
+		return "", 0
+	}
+
+	return b.Topic(), len(b.Messages)
 }
 
 func BatchGetPartitionSession(item *PublicBatch) *PartitionSession {

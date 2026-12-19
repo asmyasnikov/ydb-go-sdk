@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 )
 
 type retryableError struct {
@@ -150,6 +150,32 @@ func Unretryable(err error) unretryableError {
 
 type unretryableError struct {
 	error
+}
+
+func (e unretryableError) Code() int32 {
+	var err Error
+	if As(e.error, &err) {
+		return err.Code()
+	}
+
+	return -1
+}
+
+func (e unretryableError) Name() string {
+	var err Error
+	if As(e.error, &err) {
+		return "unretryable/" + err.Name()
+	}
+
+	return "unretryable/CUSTOM"
+}
+
+func (e unretryableError) Type() Type {
+	return TypeNonRetryable
+}
+
+func (e unretryableError) BackoffType() backoff.Type {
+	return backoff.TypeInstant
 }
 
 func (e unretryableError) Unwrap() error {

@@ -8,21 +8,21 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type grpcClientStream struct {
-	parentConn   *conn
-	stream       grpc.ClientStream
-	streamCtx    context.Context //nolint:containedctx
-	streamCancel context.CancelFunc
-	wrapping     bool
-	traceID      string
-	sentMark     *modificationMark
+	parentConn *Conn
+	stream     grpc.ClientStream
+	requestCtx context.Context //nolint:containedctx
+	wrapping   bool
+	traceID    string
+	sentMark   *modificationMark
 }
 
 func (s *grpcClientStream) Header() (metadata.MD, error) {
@@ -37,10 +37,16 @@ func (s *grpcClientStream) Context() context.Context {
 	return s.stream.Context()
 }
 
+// Endpoint returns the endpoint of the connection used by this stream.
+// It implements the optional interface used by topic writer for session logging.
+func (s *grpcClientStream) Endpoint() endpoint.Endpoint {
+	return s.parentConn.Endpoint()
+}
+
 func (s *grpcClientStream) CloseSend() (err error) {
 	var (
-		ctx    = s.streamCtx
-		onDone = trace.DriverOnConnStreamCloseSend(s.parentConn.config.Trace(), &ctx,
+		ctx    = s.requestCtx
+		onDone = gtrace.DriverOnConnStreamCloseSend(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).CloseSend"),
 		)
 	)
@@ -48,34 +54,29 @@ func (s *grpcClientStream) CloseSend() (err error) {
 		onDone(err)
 	}()
 
-	stop := s.parentConn.lastUsage.Start()
-	defer stop()
-
 	err = s.stream.CloseSend()
 	if err != nil {
-		if xerrors.IsContextError(err) {
-			return xerrors.WithStackTrace(err)
-		}
-
 		if !s.wrapping {
 			return err
 		}
 
-		return xerrors.WithStackTrace(xerrors.Transport(
-			err,
-			xerrors.WithAddress(s.parentConn.Address()),
-			xerrors.WithNodeID(s.parentConn.NodeID()),
-			xerrors.WithTraceID(s.traceID),
+		return xerrors.WithStackTrace(xerrors.Join(
+			s.requestCtx.Err(),
+			xerrors.Transport(err,
+				xerrors.WithAddress(s.parentConn.Address()),
+				xerrors.WithNodeID(s.parentConn.NodeID()),
+				xerrors.WithTraceID(s.traceID),
+			),
 		))
 	}
 
 	return nil
 }
 
-func (s *grpcClientStream) SendMsg(m interface{}) (err error) {
+func (s *grpcClientStream) SendMsg(m any) (err error) {
 	var (
-		ctx    = s.streamCtx
-		onDone = trace.DriverOnConnStreamSendMsg(s.parentConn.config.Trace(), &ctx,
+		ctx    = s.requestCtx
+		onDone = gtrace.DriverOnConnStreamSendMsg(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).SendMsg"),
 		)
 	)
@@ -83,34 +84,23 @@ func (s *grpcClientStream) SendMsg(m interface{}) (err error) {
 		onDone(err)
 	}()
 
-	stop := s.parentConn.lastUsage.Start()
-	defer stop()
-
 	err = s.stream.SendMsg(m)
 	if err != nil {
-		if xerrors.IsContextError(err) {
-			return xerrors.WithStackTrace(err)
-		}
-
-		defer func() {
-			s.parentConn.onTransportError(ctx, err)
-		}()
-
 		if !s.wrapping {
 			return err
 		}
 
 		if s.sentMark.canRetry() {
-			return xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err, xerrors.WithTraceID(s.traceID)),
-				xerrors.WithName("SendMsg"),
-			))
+			return beforeSendError(err, s.requestCtx.Err(), s.traceID, "SendMsg")
 		}
 
-		return xerrors.WithStackTrace(xerrors.Transport(err,
-			xerrors.WithAddress(s.parentConn.Address()),
-			xerrors.WithNodeID(s.parentConn.NodeID()),
-			xerrors.WithTraceID(s.traceID),
+		return xerrors.WithStackTrace(xerrors.Join(
+			s.requestCtx.Err(),
+			xerrors.Transport(err,
+				xerrors.WithAddress(s.parentConn.Address()),
+				xerrors.WithNodeID(s.parentConn.NodeID()),
+				xerrors.WithTraceID(s.traceID),
+			),
 		))
 	}
 
@@ -118,59 +108,46 @@ func (s *grpcClientStream) SendMsg(m interface{}) (err error) {
 }
 
 func (s *grpcClientStream) finish(err error) {
-	trace.DriverOnConnStreamFinish(s.parentConn.config.Trace(), s.streamCtx,
+	gtrace.DriverOnConnStreamFinish(s.parentConn.trace, s.requestCtx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).finish"), err,
 	)
-	s.streamCancel()
 }
 
-func (s *grpcClientStream) RecvMsg(m interface{}) (err error) { //nolint:funlen
+func (s *grpcClientStream) RecvMsg(m any) (err error) {
 	var (
-		ctx    = s.streamCtx
-		onDone = trace.DriverOnConnStreamRecvMsg(s.parentConn.config.Trace(), &ctx,
+		ctx    = s.requestCtx
+		onDone = gtrace.DriverOnConnStreamRecvMsg(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).RecvMsg"),
 		)
 	)
 	defer func() {
 		onDone(err)
-		if err != nil {
-			meta.CallTrailerCallback(s.streamCtx, s.stream.Trailer())
-		}
 	}()
 
-	stop := s.parentConn.lastUsage.Start()
-	defer stop()
+	if err := s.stream.RecvMsg(m); err != nil {
+		defer func() {
+			meta.CallTrailerCallback(s.requestCtx, s.stream.Trailer())
+		}()
 
-	err = s.stream.RecvMsg(m)
-	if err != nil {
 		if xerrors.Is(err, io.EOF) {
 			return io.EOF
 		}
-
-		if xerrors.IsContextError(err) {
-			return xerrors.WithStackTrace(err)
-		}
-
-		defer func() {
-			s.parentConn.onTransportError(ctx, err)
-		}()
 
 		if !s.wrapping {
 			return err
 		}
 
 		if s.sentMark.canRetry() {
-			return xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err,
-					xerrors.WithTraceID(s.traceID),
-				),
-				xerrors.WithName("RecvMsg"),
-			))
+			return beforeSendError(err, s.requestCtx.Err(), s.traceID, "RecvMsg")
 		}
 
-		return xerrors.WithStackTrace(xerrors.Transport(err,
-			xerrors.WithAddress(s.parentConn.Address()),
-			xerrors.WithNodeID(s.parentConn.NodeID()),
+		return xerrors.WithStackTrace(xerrors.Join(
+			s.requestCtx.Err(),
+			xerrors.Transport(err,
+				xerrors.WithAddress(s.parentConn.Address()),
+				xerrors.WithNodeID(s.parentConn.NodeID()),
+				xerrors.WithTraceID(s.traceID),
+			),
 		))
 	}
 

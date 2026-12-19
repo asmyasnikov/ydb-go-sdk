@@ -3,6 +3,7 @@ package config
 import (
 	"time"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/retry/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -16,7 +17,9 @@ type Common struct {
 	traceRetry           trace.Retry
 	retryBudget          budget.Budget
 
-	panicCallback func(e interface{})
+	disableSessionBalancer bool
+
+	panicCallback func(e any)
 }
 
 // AutoRetry defines auto-retry flag
@@ -26,7 +29,7 @@ func (c *Common) AutoRetry() bool {
 
 // PanicCallback returns user-defined panic callback
 // If nil - panic callback not defined
-func (c *Common) PanicCallback() func(e interface{}) {
+func (c *Common) PanicCallback() func(e any) {
 	return c.panicCallback
 }
 
@@ -60,6 +63,10 @@ func (c *Common) RetryBudget() budget.Budget {
 	return c.retryBudget
 }
 
+func (c *Common) DisableSessionBalancer() bool {
+	return c.disableSessionBalancer
+}
+
 // SetOperationTimeout define the maximum amount of time a YDB server will process
 // an operation. After timeout exceeds YDB will try to cancel operation and
 // regardless of the cancellation appropriate error will be returned to
@@ -81,7 +88,7 @@ func SetOperationCancelAfter(c *Common, operationCancelAfter time.Duration) {
 }
 
 // SetPanicCallback applies panic callback to config
-func SetPanicCallback(c *Common, panicCallback func(e interface{})) {
+func SetPanicCallback(c *Common, panicCallback func(e any)) {
 	c.panicCallback = panicCallback
 }
 
@@ -90,10 +97,18 @@ func SetAutoRetry(c *Common, autoRetry bool) {
 	c.disableAutoRetry = !autoRetry
 }
 
-func SetTraceRetry(c *Common, t *trace.Retry, opts ...trace.RetryComposeOption) {
-	c.traceRetry = *c.traceRetry.Compose(t, opts...)
+func SetTraceRetry(c *Common, t *trace.Retry) {
+	var opts []gtrace.RetryComposeOption
+	if cb := c.PanicCallback(); cb != nil {
+		opts = append(opts, gtrace.WithRetryPanicCallback(cb))
+	}
+	c.traceRetry = *gtrace.Compose(&c.traceRetry, t, opts...)
 }
 
 func SetRetryBudget(c *Common, b budget.Budget) {
 	c.retryBudget = b
+}
+
+func (c *Common) SetDisableSessionBalancer() {
+	c.disableSessionBalancer = true
 }

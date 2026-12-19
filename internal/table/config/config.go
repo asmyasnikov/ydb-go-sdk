@@ -6,6 +6,7 @@ import (
 	"github.com/jonboulle/clockwork"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -14,16 +15,6 @@ const (
 	DefaultSessionPoolCreateSessionTimeout = 5 * time.Second
 	DefaultSessionPoolSizeLimit            = 50
 	DefaultSessionPoolIdleThreshold        = 5 * time.Minute
-
-	// Deprecated: table client do not supports background session keep-aliving now.
-	// Will be removed after Oct 2024.
-	// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-	DefaultKeepAliveMinSize = 10
-
-	// Deprecated: table client do not supports background session keep-aliving now.
-	// Will be removed after Oct 2024.
-	// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-	DefaultIdleKeepAliveThreshold = 2
 
 	// Deprecated: table client do not supports background session keep-aliving now.
 	// Will be removed after Oct 2024.
@@ -76,30 +67,12 @@ func WithSessionPoolSessionUsageLimit[T interface{ uint64 | time.Duration }](lim
 	}
 }
 
-// WithKeepAliveMinSize defines lower bound for sessions in the pool. If there are more sessions open, then
-// the excess idle ones will be closed and removed after IdleKeepAliveThreshold is reached for each of them.
-// If keepAliveMinSize is less than zero, then no sessions will be preserved
-// If keepAliveMinSize is zero, the DefaultKeepAliveMinSize is used
-//
-// Deprecated: table client do not supports background session keep-aliving now.
-// Will be removed after Oct 2024.
-// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-func WithKeepAliveMinSize(keepAliveMinSize int) Option {
-	return func(c *Config) {}
-}
-
-// WithIdleKeepAliveThreshold defines number of keepAlive messages to call before the
-// session is removed if it is an excess session (see KeepAliveMinSize)
-// This means that session will be deleted after the expiration of lifetime = IdleThreshold * IdleKeepAliveThreshold
-// If IdleKeepAliveThreshold is less than zero then it will be treated as infinite and no sessions will
-// be removed ever.
-// If IdleKeepAliveThreshold is equal to zero, it will be set to DefaultIdleKeepAliveThreshold
-//
-// Deprecated: table client do not supports background session keep-aliving now.
-// Will be removed after Oct 2024.
-// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-func WithIdleKeepAliveThreshold(idleKeepAliveThreshold int) Option {
-	return func(c *Config) {}
+// WithSessionPoolWarmUpSessions sets the number of sessions to pre-create in the pool at client initialization.
+// If poolWarmUpSize is less than or equal to zero, pool warm-up is disabled.
+func WithSessionPoolWarmUpSessions(poolWarmUpSize int) Option {
+	return func(c *Config) {
+		c.poolWarmUpSize = poolWarmUpSize
+	}
 }
 
 // WithIdleThreshold sets maximum duration between any activity within session.
@@ -116,25 +89,11 @@ func WithIdleThreshold(idleThreshold time.Duration) Option {
 	}
 }
 
-// WithKeepAliveTimeout limits maximum time spent on KeepAlive request
-// If keepAliveTimeout is less than or equal to zero then the DefaultSessionPoolKeepAliveTimeout is used.
-//
-// Deprecated: table client do not supports background session keep-aliving now.
-// Will be removed after Oct 2024.
-// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-func WithKeepAliveTimeout(keepAliveTimeout time.Duration) Option {
-	return func(c *Config) {}
-}
-
 // WithCreateSessionTimeout limits maximum time spent on Create session request
 // If createSessionTimeout is less than or equal to zero then no used timeout on create session request
 func WithCreateSessionTimeout(createSessionTimeout time.Duration) Option {
 	return func(c *Config) {
-		if createSessionTimeout > 0 {
-			c.createSessionTimeout = createSessionTimeout
-		} else {
-			c.createSessionTimeout = 0
-		}
+		c.createSessionTimeout = max(createSessionTimeout, 0)
 	}
 }
 
@@ -149,9 +108,13 @@ func WithDeleteTimeout(deleteTimeout time.Duration) Option {
 }
 
 // WithTrace appends table trace to early defined traces
-func WithTrace(trace *trace.Table, opts ...trace.TableComposeOption) Option {
+func WithTrace(t *trace.Table) Option {
 	return func(c *Config) {
-		c.trace = c.trace.Compose(trace, opts...)
+		var opts []gtrace.TableComposeOption
+		if cb := c.PanicCallback(); cb != nil {
+			opts = append(opts, gtrace.WithTablePanicCallback(cb))
+		}
+		c.trace = gtrace.Compose(c.trace, t, opts...)
 	}
 }
 
@@ -159,6 +122,13 @@ func WithTrace(trace *trace.Table, opts ...trace.TableComposeOption) Option {
 func WithIgnoreTruncated() Option {
 	return func(c *Config) {
 		c.ignoreTruncated = true
+	}
+}
+
+// WithMaxRequestMessageSize sets the maximum size of request message in bytes.
+func WithMaxRequestMessageSize(maxMessageSize int) Option {
+	return func(c *Config) {
+		c.maxRequestMessageSize = maxMessageSize
 	}
 }
 
@@ -176,6 +146,18 @@ func ExecuteDataQueryOverQueryService(b bool) Option {
 func UseQuerySession(b bool) Option {
 	return func(c *Config) {
 		c.useQuerySession = b
+	}
+}
+
+func WithDisableSessionBalancer() Option {
+	return func(c *Config) {
+		c.SetDisableSessionBalancer()
+	}
+}
+
+func WithDefaultIdempotent(idempotent bool) Option {
+	return func(c *Config) {
+		c.defaultIdempotent = idempotent
 	}
 }
 
@@ -197,10 +179,14 @@ type Config struct {
 	createSessionTimeout time.Duration
 	deleteTimeout        time.Duration
 	idleThreshold        time.Duration
+	poolWarmUpSize       int
 
 	ignoreTruncated                  bool
 	useQuerySession                  bool
 	executeDataQueryOverQueryService bool
+	defaultIdempotent                bool
+
+	maxRequestMessageSize int
 
 	trace *trace.Table
 
@@ -232,16 +218,14 @@ func (c *Config) SessionUsageTTL() time.Duration {
 	return c.poolSessionUsageTTL
 }
 
-// KeepAliveMinSize is a lower bound for sessions in the pool. If there are more sessions open, then
-// the excess idle ones will be closed and removed after IdleKeepAliveThreshold is reached for each of them.
-// If KeepAliveMinSize is less than zero, then no sessions will be preserved
-// If KeepAliveMinSize is zero, the DefaultKeepAliveMinSize is used
-//
-// Deprecated: table client do not supports background session keep-aliving now.
-// Will be removed after Oct 2024.
-// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-func (c *Config) KeepAliveMinSize() int {
-	return DefaultKeepAliveMinSize
+// PoolWarmUpSize is the number of sessions to pre-create in the pool at client initialization.
+// If PoolWarmUpSize is less than or equal to zero, pool warm-up is disabled.
+func (c *Config) PoolWarmUpSize() int {
+	if c.poolWarmUpSize <= 0 {
+		return 0
+	}
+
+	return c.poolWarmUpSize
 }
 
 // IgnoreTruncated specifies behavior on truncated flag
@@ -259,18 +243,8 @@ func (c *Config) ExecuteDataQueryOverQueryService() bool {
 	return c.executeDataQueryOverQueryService
 }
 
-// IdleKeepAliveThreshold is a number of keepAlive messages to call before the
-// session is removed if it is an excess session (see KeepAliveMinSize)
-// This means that session will be deleted after the expiration of lifetime = IdleThreshold * IdleKeepAliveThreshold
-// If IdleKeepAliveThreshold is less than zero then it will be treated as infinite and no sessions will
-// be removed ever.
-// If IdleKeepAliveThreshold is equal to zero, it will be set to DefaultIdleKeepAliveThreshold
-//
-// Deprecated: table client do not supports background session keep-aliving now.
-// Will be removed after Oct 2024.
-// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
-func (c *Config) IdleKeepAliveThreshold() int {
-	return DefaultIdleKeepAliveThreshold
+func (c *Config) DefaultIdempotent() bool {
+	return c.defaultIdempotent
 }
 
 // IdleThreshold is a maximum duration between any activity within session.
@@ -304,9 +278,17 @@ func (c *Config) DeleteTimeout() time.Duration {
 	return c.deleteTimeout
 }
 
+// MaxRequestMessageSize returns the maximum size in bytes for a single request message.
+//
+// If the value is exceeded, the request will be split into several parts.
+func (c *Config) MaxRequestMessageSize() int {
+	return c.maxRequestMessageSize
+}
+
 func defaults() *Config {
 	return &Config{
 		poolLimit:            DefaultSessionPoolSizeLimit,
+		poolWarmUpSize:       0,
 		createSessionTimeout: DefaultSessionPoolCreateSessionTimeout,
 		deleteTimeout:        DefaultSessionPoolDeleteTimeout,
 		idleThreshold:        DefaultSessionPoolIdleThreshold,

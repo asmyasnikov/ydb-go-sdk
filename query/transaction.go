@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 )
 
@@ -18,27 +19,25 @@ type (
 		CommitTx(ctx context.Context) (err error)
 		Rollback(ctx context.Context) (err error)
 	}
-
-	// TransactionControl is a special YDB object for define how to start (TransactionSettings) and end (CommitTx flag)
-	// of transaction per each query
-	// Deprecated: doesn't exists any use cases, when CommitTx=false
-	TransactionControl = tx.Control
-
+	TransactionControl  = tx.Control
 	TransactionSettings = tx.Settings
 	TransactionOption   = tx.SettingsOption
-
-	// Isolation is well-known definition about isolation concurrent transactions
-	// The closest concept of isolation in ydb is transaction settings.
-	// Almost TransactionSettings matches to standard isolation levels (excluding OnlineReadOnly)
-	Isolation = tx.Settings
 )
 
+// Isolation selects a transaction mode for Query Service.
+// Pass it directly to Client or Session queries to begin and commit in one call,
+// or to Client.DoTx to set the mode for the whole transaction.
+// For Session.Begin, use the level's TxSettings method.
+type Isolation = options.Isolation
+
 const (
-	SerializableRW                = tx.SerializableRW
-	SnapshotRO                    = tx.SnapshotRO
-	OnlineRO                      = tx.OnlineRO
-	OnlineROWithInconsistentReads = tx.OnlineROWithInconsistentReads
-	StaleRO                       = tx.StaleRO
+	SerializableRW                = options.SerializableRW
+	StrictSerializableRW          = options.StrictSerializableRW
+	SnapshotRO                    = options.SnapshotRO
+	SnapshotRW                    = options.SnapshotRW
+	OnlineRO                      = options.OnlineRO
+	OnlineROWithInconsistentReads = options.OnlineROWithInconsistentReads
+	StaleRO                       = options.StaleRO
 )
 
 // BeginTx returns selector transaction control option
@@ -65,17 +64,27 @@ func TxControl(opts ...tx.ControlOption) *TransactionControl {
 }
 
 // EmptyTxControl defines transaction control inference on server-side by query content
+// Deprecated: Use ImplicitTxControl instead.
+// Will be removed after May 2026.
+// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
 func EmptyTxControl() *TransactionControl {
+	return ImplicitTxControl()
+}
+
+// ImplicitTxControl defines transaction control inference on server-side by query content
+// See more about implicit transactions on
+// [ydb.tech](https://ydb.tech/docs/en/concepts/transactions?version=v25.2#implicit)
+func ImplicitTxControl() *TransactionControl {
 	return nil
 }
 
 // NoTx defines nil transaction control
 // This is wrong name for transaction control inference on server-side by query content
-// Deprecated: Use EmptyTxControl instead.
+// Deprecated: Use ImplicitTxControl instead.
 // Will be removed after Oct 2025.
 // Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
 func NoTx() *TransactionControl {
-	return EmptyTxControl()
+	return ImplicitTxControl()
 }
 
 // DefaultTxControl returns default transaction control for use default tx control on server-side
@@ -86,6 +95,11 @@ func DefaultTxControl() *TransactionControl {
 // SerializableReadWriteTxControl returns transaction control with serializable read-write isolation mode
 func SerializableReadWriteTxControl(opts ...tx.ControlOption) *TransactionControl {
 	return tx.SerializableReadWriteTxControl(opts...)
+}
+
+// StrictSerializableReadWriteTxControl selects strict serializable read-write mode.
+func StrictSerializableReadWriteTxControl(opts ...tx.ControlOption) *TransactionControl {
+	return tx.StrictSerializableReadWriteTxControl(opts...)
 }
 
 // OnlineReadOnlyTxControl returns online read-only transaction control
@@ -112,9 +126,14 @@ func SnapshotReadOnlyTxControl() *TransactionControl {
 	)
 }
 
+// SnapshotReadWriteTxControl returns snapshot read-write transaction control
+func SnapshotReadWriteTxControl(opts ...tx.ControlOption) *TransactionControl {
+	return tx.SnapshotReadWriteTxControl(opts...)
+}
+
 // TxSettings returns transaction settings
 func TxSettings(opts ...tx.SettingsOption) TransactionSettings {
-	return tx.NewSettings(opts...)
+	return opts
 }
 
 func WithDefaultTxMode() TransactionOption {
@@ -125,8 +144,18 @@ func WithSerializableReadWrite() TransactionOption {
 	return tx.WithSerializableReadWrite()
 }
 
+// WithStrictSerializableReadWrite selects strict serializable read-write mode for Query Service.
+// Applying this option to Table API settings panics because Table API has no corresponding mode.
+func WithStrictSerializableReadWrite() TransactionOption {
+	return tx.WithStrictSerializableReadWrite()
+}
+
 func WithSnapshotReadOnly() TransactionOption {
 	return tx.WithSnapshotReadOnly()
+}
+
+func WithSnapshotReadWrite() TransactionOption {
+	return tx.WithSnapshotReadWrite()
 }
 
 func WithStaleReadOnly() TransactionOption {

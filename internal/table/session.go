@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"strconv"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	balancerContext "github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/feature"
@@ -26,8 +28,10 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/safe"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/scanner"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
@@ -38,7 +42,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type (
@@ -46,13 +49,12 @@ type (
 		execute(
 			ctx context.Context,
 			txControl *tx.Control,
-			request *Ydb_Table.ExecuteDataQueryRequest,
+			request *options.ExecuteDataQueryDesc,
 			callOptions ...grpc.CallOption,
 		) (*transaction, result.Result, error)
 	}
 	tableClientExecutor struct {
-		client          Ydb_Table_V1.TableServiceClient
-		ignoreTruncated bool
+		client Ydb_Table_V1.TableServiceClient
 	}
 	queryClientExecutor struct {
 		client Ydb_Query_V1.QueryServiceClient
@@ -131,7 +133,7 @@ func queryExecuteStreamResultToTableResult(
 func (e queryClientExecutor) execute(
 	ctx context.Context,
 	txControl *tx.Control,
-	executeDataQueryRequest *Ydb_Table.ExecuteDataQueryRequest,
+	executeDataQueryRequest *options.ExecuteDataQueryDesc,
 	callOptions ...grpc.CallOption,
 ) (_ *transaction, _ result.Result, finalErr error) {
 	request := &Ydb_Query.ExecuteQueryRequest{}
@@ -139,6 +141,10 @@ func (e queryClientExecutor) execute(
 	request.SessionId = executeDataQueryRequest.GetSessionId()
 	request.ExecMode = Ydb_Query.ExecMode_EXEC_MODE_EXECUTE
 	request.TxControl = txControl.ToYdbQueryTransactionControl()
+	if request.GetTxControl() != nil {
+		// options.WithCommit() sets the commit flag only in the table request
+		request.TxControl.CommitTx = executeDataQueryRequest.GetTxControl().GetCommitTx()
+	}
 	request.Query = &Ydb_Query.ExecuteQueryRequest_QueryContent{
 		QueryContent: &Ydb_Query.QueryContent{
 			Syntax: Ydb_Query.Syntax_SYNTAX_YQL_V1,
@@ -148,9 +154,6 @@ func (e queryClientExecutor) execute(
 	request.Parameters = executeDataQueryRequest.GetParameters()
 	request.StatsMode = statsModeToStatsMode(executeDataQueryRequest.GetCollectStats())
 	request.ConcurrentResultSets = false
-
-	ctx, cancel := xcontext.WithDone(xcontext.ValueOnly(ctx), e.core.Done())
-	defer cancel()
 
 	stream, err := e.client.ExecuteQuery(ctx, request, callOptions...)
 	if err != nil {
@@ -166,18 +169,16 @@ func (e queryClientExecutor) execute(
 
 func (e tableClientExecutor) execute(
 	ctx context.Context,
-	txControl *tx.Control,
-	request *Ydb_Table.ExecuteDataQueryRequest,
+	_ *tx.Control,
+	request *options.ExecuteDataQueryDesc,
 	callOptions ...grpc.CallOption,
 ) (*transaction, result.Result, error) {
-	request.TxControl = txControl.ToYdbTableTransactionControl()
-
-	r, err := executeDataQuery(ctx, e.client, request, callOptions...)
+	r, err := executeDataQuery(ctx, e.client, request.ExecuteDataQueryRequest, callOptions...)
 	if err != nil {
 		return nil, nil, xerrors.WithStackTrace(err)
 	}
 
-	return executeQueryResult(r, request.GetTxControl(), e.ignoreTruncated)
+	return executeQueryResult(r, request.GetTxControl(), request.IgnoreTruncated)
 }
 
 var (
@@ -260,11 +261,11 @@ func (s *Session) SetStatus(status table.SessionStatus) {
 func newSession(ctx context.Context, cc grpc.ClientConnInterface, config *config.Config) (
 	s *Session, finalErr error,
 ) {
-	onDone := trace.TableOnSessionNew(config.Trace(), &ctx,
+	onDone := gtrace.TableOnSessionNew(config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.newSession"),
 	)
 	defer func() {
-		onDone(s, finalErr)
+		onDone(safe.SessionInfo(s), finalErr)
 	}()
 
 	if config.UseQuerySession() {
@@ -277,7 +278,8 @@ func newSession(ctx context.Context, cc grpc.ClientConnInterface, config *config
 func newTableSession(
 	ctx context.Context, cc grpc.ClientConnInterface, config *config.Config,
 ) (*Session, error) {
-	response, err := Ydb_Table_V1.NewTableServiceClient(cc).CreateSession(ctx,
+	response, err := Ydb_Table_V1.NewTableServiceClient(cc).CreateSession(
+		balancer.BanOnSessionCreate(ctx),
 		&Ydb_Table.CreateSessionRequest{
 			OperationParams: operation.Params(
 				ctx,
@@ -315,8 +317,7 @@ func newTableSession(
 	)
 	s.closeOnce = xsync.OnceFunc(closeTableSession(s.client, s.config, s.id))
 	s.dataQuery = tableClientExecutor{
-		client:          s.client,
-		ignoreTruncated: s.config.IgnoreTruncated(),
+		client: s.client,
 	}
 
 	return s, nil
@@ -324,8 +325,14 @@ func newTableSession(
 
 func closeTableSession(c Ydb_Table_V1.TableServiceClient, cfg *config.Config, id string) func(context.Context) error {
 	return func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			return xerrors.WithStackTrace(err)
+		// The caller context may already be done: the pool closes in-flight sessions
+		// after its done channel is closed, and Pool.Close passes the caller context
+		// straight through. The session id is known here, so detach from the caller
+		// cancellation and still send DeleteSession - otherwise the session stays on
+		// the server until the server-side idle timeout expires.
+		// The query service session core does the same (see query.(*sessionCore).deleteSession).
+		if ctx.Err() != nil {
+			ctx = xcontext.ValueOnly(ctx)
 		}
 
 		if t := cfg.DeleteTimeout(); t > 0 {
@@ -402,8 +409,7 @@ func newQuerySession(
 		}
 	} else {
 		s.dataQuery = tableClientExecutor{
-			client:          s.client,
-			ignoreTruncated: s.config.IgnoreTruncated(),
+			client: s.client,
 		}
 	}
 
@@ -430,7 +436,7 @@ func (s *Session) ID() string {
 }
 
 func (s *Session) Close(ctx context.Context) (finalErr error) {
-	onDone := trace.TableOnSessionDelete(s.config.Trace(), &ctx,
+	onDone := gtrace.TableOnSessionDelete(s.config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).Close"),
 		s,
 	)
@@ -466,7 +472,7 @@ func (s *Session) checkCloseHint(md metadata.MD) {
 func (s *Session) KeepAlive(ctx context.Context) (err error) {
 	var (
 		result Ydb_Table.KeepAliveResult
-		onDone = trace.TableOnSessionKeepAlive(
+		onDone = gtrace.TableOnSessionKeepAlive(
 			s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).KeepAlive"),
 			s,
@@ -620,9 +626,10 @@ func processColumns(columns []*Ydb_Table.ColumnMeta) []options.Column {
 	cs := make([]options.Column, len(columns))
 	for i, c := range columns {
 		cs[i] = options.Column{
-			Name:   c.GetName(),
-			Type:   types.TypeFromYDB(c.GetType()),
-			Family: c.GetFamily(),
+			Name:         c.GetName(),
+			Type:         types.TypeFromYDB(c.GetType()),
+			Family:       c.GetFamily(),
+			DefaultValue: value.GetDefaultFromYDB(c),
 		}
 	}
 
@@ -694,9 +701,7 @@ func processColumnFamilies(families []*Ydb_Table.ColumnFamily) []options.ColumnF
 
 func processAttributes(attrs map[string]string) map[string]string {
 	attributes := make(map[string]string, len(attrs))
-	for k, v := range attrs {
-		attributes[k] = v
-	}
+	maps.Copy(attributes, attrs)
 
 	return attributes
 }
@@ -710,6 +715,8 @@ func processIndexes(indexes []*Ydb_Table.TableIndexDescription) []options.IndexD
 			typ = options.IndexTypeGlobalAsync
 		case *Ydb_Table.TableIndexDescription_GlobalIndex:
 			typ = options.IndexTypeGlobal
+		case *Ydb_Table.TableIndexDescription_GlobalUniqueIndex:
+			typ = options.IndexTypeGlobalUnique
 		}
 		idxs[i] = options.IndexDescription{
 			Name:         idx.GetName(),
@@ -919,7 +926,7 @@ func (s *Session) Explain(ctx context.Context, sql string) (exp table.DataQueryE
 	var (
 		result   Ydb_Table.ExplainQueryResult
 		response *Ydb_Table.ExplainDataQueryResponse
-		onDone   = trace.TableOnSessionQueryExplain(
+		onDone   = gtrace.TableOnSessionQueryExplain(
 			s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).Explain"),
 			s, sql,
@@ -968,7 +975,7 @@ func (s *Session) Prepare(ctx context.Context, queryText string) (_ table.Statem
 		stmt     *statement
 		response *Ydb_Table.PrepareDataQueryResponse
 		result   Ydb_Table.PrepareQueryResult
-		onDone   = trace.TableOnSessionQueryPrepare(
+		onDone   = gtrace.TableOnSessionQueryPrepare(
 			s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).Prepare"),
 			s, queryText,
@@ -1051,7 +1058,7 @@ func (s *Session) Execute(ctx context.Context, txControl *table.TransactionContr
 		}
 	}
 
-	onDone := trace.TableOnSessionQueryExecute(
+	onDone := gtrace.TableOnSessionQueryExecute(
 		s.config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).Execute"),
 		s, q, params,
@@ -1061,7 +1068,7 @@ func (s *Session) Execute(ctx context.Context, txControl *table.TransactionContr
 		onDone(txr, false, r, err)
 	}()
 
-	t, r, err := s.dataQuery.execute(ctx, txControl, request.ExecuteDataQueryRequest, callOptions...)
+	t, r, err := s.dataQuery.execute(ctx, txControl, &request, callOptions...)
 	if err != nil {
 		return nil, nil, xerrors.WithStackTrace(err)
 	}
@@ -1296,7 +1303,7 @@ func (s *Session) StreamReadTable(
 	opts ...options.ReadTableOption,
 ) (_ result.StreamResult, err error) {
 	var (
-		onDone = trace.TableOnSessionQueryStreamRead(s.config.Trace(), &ctx,
+		onDone = gtrace.TableOnSessionQueryStreamRead(s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).StreamReadTable"),
 			s,
 		)
@@ -1317,11 +1324,14 @@ func (s *Session) StreamReadTable(
 	}
 
 	ctx, cancel := xcontext.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 
 	stream, err = s.client.StreamReadTable(ctx, &request)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -1383,7 +1393,7 @@ func (s *Session) StreamExecuteScanQuery(ctx context.Context, sql string, parame
 ) (_ result.StreamResult, err error) {
 	var (
 		q      = queryFromText(sql)
-		onDone = trace.TableOnSessionQueryStreamExecute(
+		onDone = gtrace.TableOnSessionQueryStreamExecute(
 			s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).StreamExecuteScanQuery"),
 			s, q, parameters,
@@ -1413,11 +1423,14 @@ func (s *Session) StreamExecuteScanQuery(ctx context.Context, sql string, parame
 	}
 
 	ctx, cancel := xcontext.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 
 	stream, err = s.client.StreamExecuteScanQuery(ctx, &request, callOptions...)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -1458,7 +1471,7 @@ func (s *Session) BulkUpsert(ctx context.Context, table string, rows value.Value
 ) (err error) {
 	var (
 		callOptions []grpc.CallOption
-		onDone      = trace.TableOnSessionBulkUpsert(s.config.Trace(), &ctx,
+		onDone      = gtrace.TableOnSessionBulkUpsert(s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).BulkUpsert"), s,
 		)
 	)
@@ -1500,7 +1513,7 @@ func (s *Session) BeginTransaction(
 	var (
 		result   Ydb_Table.BeginTransactionResult
 		response *Ydb_Table.BeginTransactionResponse
-		onDone   = trace.TableOnTxBegin(
+		onDone   = gtrace.TableOnTxBegin(
 			s.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/table.(*Session).BeginTransaction"),
 			s,

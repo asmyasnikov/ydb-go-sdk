@@ -1,10 +1,14 @@
 package topicoptions
 
 import (
+	"context"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmultiwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topictypes"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -17,16 +21,19 @@ type WriterOption = topicwriterinternal.PublicWriterOption
 type WriteSessionMetadata map[string]string
 
 // CreateEncoderFunc for create message decoders
-type CreateEncoderFunc = topicwriterinternal.PublicCreateEncoderFunc
+type CreateEncoderFunc = topicwritercommon.PublicCreateEncoderFunc
 
 // ResettableWriter is able to reset a nested writer between uses.
-type ResetableWriter = topicwriterinternal.PublicResetableWriter
+type ResetableWriter = topicwritercommon.PublicResetableWriter
 
 // WithWriterAddEncoder add custom codec implementation to writer.
 // It allows to set custom codecs implementations for custom and internal codecs.
 //
 // If CreateEncoderFunc returns a writer implementing ResetableWriter, then the compression objects
 // will be reused for this codec. This will reduce the load on the GC.
+// Reusing the returned option across writers also shares their compression objects.
+// Idle objects may be discarded during garbage collection, as with sync.Pool.
+// Separate calls to WithWriterAddEncoder keep their pools independent.
 func WithWriterAddEncoder(codec topictypes.Codec, f CreateEncoderFunc) WriterOption {
 	return topicwriterinternal.WithAddEncoder(rawtopiccommon.Codec(codec), f)
 }
@@ -54,6 +61,30 @@ func WithWriterCompressorCount(num int) WriterOption {
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithWriterMaxQueueLen(num int) WriterOption {
 	return topicwriterinternal.WithMaxQueueLen(num)
+}
+
+// WithWriterErrOnQueueFull configures topic writer Write behavior when the internal
+// message queue is full.
+//
+// When enable is false (default), the call blocks until queue space becomes
+// available or the call context is cancelled. This preserves the pre-existing
+// behavior.
+//
+// When enable is true, the call returns with ErrQueueLimitExceed
+// (see package topic/topicwriter) immediately, without blocking. This is useful for
+// preventing unbounded memory growth (OOM) when
+// messages are produced faster than the writer can flush them to the server, for
+// example during connection problems or when the consumer is slow. In this mode the
+// caller is responsible for implementing back-pressure (e.g. dropping messages,
+// logging, retrying with its own budget).
+//
+// Note: when the queue is completely empty, the implementation may still accept
+// a single request larger than the queue size (soft limit), in order not to
+// break large batches on otherwise idle writers. Later calls may fail with the same
+// ErrQueueLimitExceed as soon
+// as the queue is non-full but cannot fit the new batch.
+func WithWriterErrOnQueueFull(enable bool) WriterOption {
+	return topicwriterinternal.WithErrOnQueueFull(enable)
 }
 
 // WithWriterMessageMaxBytesSize set max body size of one message in bytes.
@@ -100,13 +131,57 @@ func WithWriterProducerID(producerID string) WriterOption {
 // Use WithWriterPartitionID instead.
 // Will be removed after Oct 2024.
 // Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
+//
+// See [WithWriterPartitionID] for important usage limitations.
 func WithPartitionID(partitionID int64) WriterOption {
 	return WithWriterPartitionID(partitionID)
 }
 
-// WithWriterPartitionID set direct partition id on write session level
+// WithWriterPartitionID pins all writes in the session to a single partition ID.
+//
+// Avoid this option on topics with automatic partitioning (auto-split). After a split
+// the pinned partition may become inactive; the server can then respond with OVERLOADED,
+// which the SDK treats as retryable, so the writer may retry indefinitely and appear
+// stuck.
 func WithWriterPartitionID(partitionID int64) WriterOption {
 	return topicwriterinternal.WithPartitioning(topicwriterinternal.NewPartitioningWithPartitionID(partitionID))
+}
+
+// WithWriterDirectWrite enables direct writes from the SDK to the YDB node that
+// hosts the target partition, bypassing the topic proxy. When the partition is
+// known the writer resolves the hosting node via DescribeTopic(IncludeLocation=true)
+// and binds the gRPC stream to it.
+//
+// The partition can be pinned by the caller via [WithWriterPartitionID], in which
+// case the very first connect already goes direct. Without a pinned partition
+// the first connect goes through the proxy as usual; the partition the server
+// assigns in the InitResponse is captured, the stream is torn down, and the
+// next reconnect binds to the partition's node. User Write calls are parked on
+// the SDK side until the rebound session is ready, so messages never leak to
+// the proxy node.
+//
+// On any session failure the next reconnect re-resolves the partition and hosting
+// node from scratch (proxy probe when the partition is not pinned, then
+// DescribeTopic). This handles topics with auto-partitioning (split / merge
+// invalidates the old partition) and node migrations the SDK can't detect on
+// its own. A user-pinned partition ID stays in writer options; only location
+// and generation are refreshed on each connect.
+//
+// Transient lookup errors (UNAVAILABLE, OVERLOADED, etc.) are retried by the
+// existing writer reconnect loop. Terminal errors (BAD_REQUEST, SCHEME_ERROR,
+// missing partition) stop the writer.
+//
+// Direct write requires either [WithWriterPartitionID] or a producer ID
+// (including the auto-generated one when [WithProducerID] was not set).
+//
+// Every node that hosts a partition of the topic must be reachable from the client.
+// If a write is routed to an unreachable node, the SDK may retry indefinitely and
+// appear stuck. When only a subset of cluster nodes is accessible (for example,
+// through a single proxy endpoint), do not enable this option.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithWriterDirectWrite(enable bool) WriterOption {
+	return topicwriterinternal.WithDirectWrite(enable)
 }
 
 // WithSyncWrite
@@ -200,6 +275,21 @@ func WithWriterSetAutoCreatedAt(val bool) WriterOption {
 	return topicwriterinternal.WithAutosetCreatedTime(val)
 }
 
+// WithWriterConnectTimeout sets the timeout for one attempt to connect and initialize a writer stream.
+// The timeout stops after initialization and does not limit the lifetime of an established stream.
+//
+// Zero inherits the Topic client's operation timeout, falling back to one minute when that timeout is zero.
+// A negative timeout disables this limit, including an inherited operation timeout.
+//
+// This option does not limit the total time spent reconnecting; use [WithWriterStartTimeout] for that.
+func WithWriterConnectTimeout(timeout time.Duration) WriterOption {
+	if timeout < 0 {
+		timeout = value.InfiniteDuration
+	}
+
+	return topicwriterinternal.WithConnectTimeout(timeout)
+}
+
 // WithWriterStartTimeout mean timeout for connect to writer stream and work some time without errors
 func WithWriterStartTimeout(timeout time.Duration) WriterOption {
 	return topicwriterinternal.WithStartTimeout(timeout)
@@ -213,4 +303,25 @@ func WithWriterTrace(t trace.Topic) WriterOption { //nolint:gocritic
 // WithWriterUpdateTokenInterval set time interval between send auth token to the server
 func WithWriterUpdateTokenInterval(interval time.Duration) WriterOption {
 	return topicwriterinternal.WithTokenUpdateInterval(interval)
+}
+
+// WithWriterLogContext allows providing a context.Context instance which will be used
+// in log/topic events.
+func WithWriterLogContext(ctx context.Context) WriterOption {
+	return func(cfg *topicwriterinternal.WriterReconnectorConfig) {
+		cfg.LogContext = ctx
+	}
+}
+
+// WithWriteToManyPartitions sets configuration for writing to multiple partitions.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithWriteToManyPartitions(opts ...MultiWriterOption) WriterOption {
+	return func(writerCfg *topicwriterinternal.WriterReconnectorConfig) {
+		multiWriterCfg := &topicmultiwriter.MultiWriterConfig{}
+		for _, opt := range opts {
+			opt(multiWriterCfg)
+		}
+		writerCfg.MultiWriterConfig = multiWriterCfg
+	}
 }

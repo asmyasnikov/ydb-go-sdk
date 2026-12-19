@@ -2,10 +2,10 @@ package sugar
 
 import (
 	"context"
-	"errors"
 	"io"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/scanner"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result/indexed"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result/named"
@@ -15,16 +15,21 @@ type result struct {
 	r   query.Result
 	rs  query.ResultSet
 	row query.Row
+	err error
 }
 
 func (r *result) NextResultSet(ctx context.Context) bool {
 	var err error
 	r.rs, err = r.r.NextResultSet(ctx)
-	if err != nil && errors.Is(err, io.EOF) {
+	if err != nil {
+		if !xerrors.Is(err, io.EOF) && r.err == nil {
+			r.err = err
+		}
+
 		return false
 	}
 
-	return err == nil && r.rs != nil
+	return r.rs != nil
 }
 
 func (r *result) NextRow() bool {
@@ -34,7 +39,11 @@ func (r *result) NextRow() bool {
 
 	var err error
 	r.row, err = r.rs.NextRow(context.Background())
-	if err != nil && errors.Is(err, io.EOF) {
+	if err != nil {
+		if !xerrors.Is(err, io.EOF) && r.err == nil {
+			r.err = err
+		}
+
 		return false
 	}
 
@@ -42,7 +51,7 @@ func (r *result) NextRow() bool {
 }
 
 func (r *result) Scan(indexedValues ...indexed.RequiredOrOptional) error {
-	values := make([]interface{}, 0, len(indexedValues))
+	values := make([]any, 0, len(indexedValues))
 	for _, value := range indexedValues {
 		values = append(values, value)
 	}
@@ -59,12 +68,12 @@ func (r *result) ScanNamed(namedValues ...named.Value) error {
 	return r.row.ScanNamed(values...)
 }
 
-func (r *result) ScanStruct(dst interface{}) error {
+func (r *result) ScanStruct(dst any) error {
 	return r.row.ScanStruct(dst)
 }
 
 func (r *result) Err() error {
-	return nil
+	return r.err
 }
 
 func (r *result) Close() error {

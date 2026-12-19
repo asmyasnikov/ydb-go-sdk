@@ -12,18 +12,18 @@ import (
 	"github.com/google/uuid"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/decimal"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/scanner"
 	internalTypes "github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/decimal"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result/indexed"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result/named"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 type valueScanner struct {
@@ -373,7 +373,7 @@ func (s *valueScanner) setColumnIndexes(columns []string) {
 //	    uuid
 //
 //nolint:gocyclo,funlen
-func (s *valueScanner) any() interface{} {
+func (s *valueScanner) any() any {
 	x := s.stack.current()
 	if s.Err() != nil || x.isEmpty() {
 		return nil
@@ -414,22 +414,29 @@ func (s *valueScanner) any() interface{} {
 	case internalTypes.Bytes:
 		return s.bytes()
 	case internalTypes.UUID:
-		// replace to good uuid on migration
 		return s.uuidBytesWithIssue1501()
 	case internalTypes.Uint32:
 		return s.uint32()
 	case internalTypes.Date:
 		return value.DateToTime(s.uint32())
+	case internalTypes.Date32:
+		return value.Date32ToTime(s.int32())
 	case internalTypes.Datetime:
 		return value.DatetimeToTime(s.uint32())
+	case internalTypes.Datetime64:
+		return value.Datetime64ToTime(s.int64())
 	case internalTypes.Uint64:
 		return s.uint64()
 	case internalTypes.Timestamp:
 		return value.TimestampToTime(s.uint64())
+	case internalTypes.Timestamp64:
+		return value.Timestamp64ToTime(s.int64())
 	case internalTypes.Int64:
 		return s.int64()
 	case internalTypes.Interval:
 		return value.IntervalToDuration(s.int64())
+	case internalTypes.Interval64:
+		return value.Interval64ToDuration(s.int64())
 	case internalTypes.TzDate:
 		src, err := value.TzDateToTime(s.text())
 		if err != nil {
@@ -453,13 +460,21 @@ func (s *valueScanner) any() interface{} {
 		return src
 	case internalTypes.Text, internalTypes.DyNumber:
 		return s.text()
-	case
-		internalTypes.YSON,
-		internalTypes.JSON,
-		internalTypes.JSONDocument:
+	case internalTypes.YSON:
+		switch x := s.stack.currentValue().(type) {
+		case *Ydb.Value_TextValue:
+			return xstring.ToBytes(x.TextValue)
+		case *Ydb.Value_BytesValue:
+			return x.BytesValue
+		default:
+			_ = s.errorf(0, "valueScanner.any(): incorrect YSON underlying type %T (expected TextValue or BytesValue)", x)
+
+			return nil
+		}
+	case internalTypes.JSON, internalTypes.JSONDocument:
 		return xstring.ToBytes(s.text())
 	default:
-		_ = s.errorf(0, "unknown primitive types")
+		_ = s.errorf(0, "unknown primitive type '%+v'", p)
 
 		return nil
 	}
@@ -787,8 +802,17 @@ func (s *valueScanner) setString(dst *string) {
 	switch t := s.stack.current().t.GetTypeId(); t {
 	case Ydb.Type_UUID:
 		_ = s.errorf(0, "ydb: failed scan uuid: %w", value.ErrIssue1501BadUUID)
-	case Ydb.Type_UTF8, Ydb.Type_DYNUMBER, Ydb.Type_YSON, Ydb.Type_JSON, Ydb.Type_JSON_DOCUMENT:
+	case Ydb.Type_UTF8, Ydb.Type_DYNUMBER, Ydb.Type_JSON, Ydb.Type_JSON_DOCUMENT:
 		*dst = s.text()
+	case Ydb.Type_YSON:
+		switch x := s.stack.currentValue().(type) {
+		case *Ydb.Value_TextValue:
+			*dst = x.TextValue
+		case *Ydb.Value_BytesValue:
+			*dst = xstring.FromBytes(x.BytesValue)
+		default:
+			_ = s.errorf(0, "scan row failed: incorrect YSON underlying type %T (expected TextValue or BytesValue)", x)
+		}
 	case Ydb.Type_STRING:
 		*dst = xstring.FromBytes(s.bytes())
 	default:
@@ -800,8 +824,17 @@ func (s *valueScanner) setByte(dst *[]byte) {
 	switch t := s.stack.current().t.GetTypeId(); t {
 	case Ydb.Type_UUID:
 		_ = s.errorf(0, "ydb: failed to scan uuid: %w", value.ErrIssue1501BadUUID)
-	case Ydb.Type_UTF8, Ydb.Type_DYNUMBER, Ydb.Type_YSON, Ydb.Type_JSON, Ydb.Type_JSON_DOCUMENT:
+	case Ydb.Type_UTF8, Ydb.Type_DYNUMBER, Ydb.Type_JSON, Ydb.Type_JSON_DOCUMENT:
 		*dst = xstring.ToBytes(s.text())
+	case Ydb.Type_YSON:
+		switch x := s.stack.currentValue().(type) {
+		case *Ydb.Value_TextValue:
+			*dst = xstring.ToBytes(x.TextValue)
+		case *Ydb.Value_BytesValue:
+			*dst = x.BytesValue
+		default:
+			_ = s.errorf(0, "scan row failed: incorrect YSON underlying type %T (expected TextValue or BytesValue)", x)
+		}
 	case Ydb.Type_STRING:
 		*dst = s.bytes()
 	default:
@@ -809,12 +842,12 @@ func (s *valueScanner) setByte(dst *[]byte) {
 	}
 }
 
-func (s *valueScanner) trySetByteArray(v interface{}, optional, def bool) bool {
+func (s *valueScanner) trySetByteArray(v any, optional, def bool) bool {
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Ptr {
+	if rv.Kind() == reflect.Pointer {
 		rv = rv.Elem()
 	}
-	if rv.Kind() == reflect.Ptr {
+	if rv.Kind() == reflect.Pointer {
 		if !optional {
 			return false
 		}
@@ -851,7 +884,7 @@ func (s *valueScanner) trySetByteArray(v interface{}, optional, def bool) bool {
 }
 
 //nolint:gocyclo,funlen
-func (s *valueScanner) scanRequired(v interface{}) {
+func (s *valueScanner) scanRequired(v any) {
 	switch v := v.(type) {
 	case *bool:
 		*v = s.bool()
@@ -893,7 +926,7 @@ func (s *valueScanner) scanRequired(v interface{}) {
 		*v = s.uuidBytesWithIssue1501()
 	case *uuid.UUID:
 		*v = s.uuid()
-	case *interface{}:
+	case *any:
 		*v = s.any()
 	case *value.Value:
 		*v = s.value()
@@ -931,7 +964,7 @@ func (s *valueScanner) scanRequired(v interface{}) {
 }
 
 //nolint:gocyclo, funlen
-func (s *valueScanner) scanOptional(v interface{}, defaultValueForOptional bool) {
+func (s *valueScanner) scanOptional(v any, defaultValueForOptional bool) {
 	if defaultValueForOptional {
 		if s.isNull() {
 			s.setDefaultValue(v)
@@ -1090,7 +1123,7 @@ func (s *valueScanner) scanOptional(v interface{}, defaultValueForOptional bool)
 			src := s.uuid()
 			*v = &src
 		}
-	case **interface{}:
+	case **any:
 		if s.isNull() {
 			*v = nil
 		} else {
@@ -1143,7 +1176,7 @@ func (s *valueScanner) scanOptional(v interface{}, defaultValueForOptional bool)
 		ok := s.trySetByteArray(v, true, false)
 		if !ok {
 			rv := reflect.TypeOf(v)
-			if rv.Kind() == reflect.Ptr && rv.Elem().Kind() == reflect.Ptr {
+			if rv.Kind() == reflect.Pointer && rv.Elem().Kind() == reflect.Pointer {
 				_ = s.errorf(0, "scan row failed: type %T is unknown", v)
 			} else {
 				_ = s.errorf(0, "scan row failed: type %T is not optional! use double pointer or sql.Scanner.", v)
@@ -1153,7 +1186,7 @@ func (s *valueScanner) scanOptional(v interface{}, defaultValueForOptional bool)
 }
 
 //nolint:funlen
-func (s *valueScanner) setDefaultValue(dst interface{}) {
+func (s *valueScanner) setDefaultValue(dst any) {
 	switch v := dst.(type) {
 	case *bool:
 		*v = false
@@ -1187,7 +1220,7 @@ func (s *valueScanner) setDefaultValue(dst interface{}) {
 		*v = nil
 	case *[16]byte:
 		*v = [16]byte{}
-	case *interface{}:
+	case *any:
 		*v = nil
 	case *value.Value:
 		*v = s.value()
@@ -1222,7 +1255,7 @@ func (r *baseResult) SetErr(err error) {
 	})
 }
 
-func (s *valueScanner) errorf(depth int, f string, args ...interface{}) error {
+func (s *valueScanner) errorf(depth int, f string, args ...any) error {
 	s.errMtx.Lock()
 	defer s.errMtx.Unlock()
 	if s.err != nil {
@@ -1233,9 +1266,9 @@ func (s *valueScanner) errorf(depth int, f string, args ...interface{}) error {
 	return s.err
 }
 
-func (s *valueScanner) typeError(act, exp interface{}) {
+func (s *valueScanner) typeError(act, exp any) {
 	_ = s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"unexpected types during scan at %q %s: %s; want %s",
 		s.path(),
 		s.getType(),
@@ -1244,10 +1277,10 @@ func (s *valueScanner) typeError(act, exp interface{}) {
 	)
 }
 
-func (s *valueScanner) valueTypeError(act, exp interface{}) {
+func (s *valueScanner) valueTypeError(act, exp any) {
 	// unexpected value during scan at \"migration_status\" Int64: NullFlag; want Int64
 	_ = s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"unexpected value during scan at %q %s: %s; want %s",
 		s.path(),
 		s.getType(),
@@ -1258,7 +1291,7 @@ func (s *valueScanner) valueTypeError(act, exp interface{}) {
 
 func (s *valueScanner) notFoundColumnByIndex(idx int) error {
 	return s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"not found %d column",
 		idx,
 	)
@@ -1266,7 +1299,7 @@ func (s *valueScanner) notFoundColumnByIndex(idx int) error {
 
 func (s *valueScanner) notFoundColumnName(name string) error {
 	return s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"not found column '%s'",
 		name,
 	)
@@ -1274,15 +1307,15 @@ func (s *valueScanner) notFoundColumnName(name string) error {
 
 func (s *valueScanner) noColumnError(name string) error {
 	return s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"no column %q",
 		name,
 	)
 }
 
-func (s *valueScanner) overflowError(i, n interface{}) error {
+func (s *valueScanner) overflowError(i, n any) error {
 	return s.errorf(
-		2, //nolint:gomnd
+		2, //nolint:mnd
 		"overflow error: %d overflows capacity of %t",
 		i,
 		n,
@@ -1368,7 +1401,7 @@ func (s *scanStack) current() item {
 	return s.v[s.p]
 }
 
-func (s *scanStack) currentValue() interface{} {
+func (s *scanStack) currentValue() any {
 	if v := s.current().v; v != nil {
 		return v.GetValue()
 	}
@@ -1376,7 +1409,7 @@ func (s *scanStack) currentValue() interface{} {
 	return nil
 }
 
-func (s *scanStack) currentType() interface{} {
+func (s *scanStack) currentType() any {
 	if t := s.current().t; t != nil {
 		return t.GetType()
 	}

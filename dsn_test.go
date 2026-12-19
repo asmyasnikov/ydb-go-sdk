@@ -27,10 +27,10 @@ func TestParse(t *testing.T) {
 		return c
 	}
 	newLegacyConn := func(opts ...xtable.Option) *xtable.Conn {
-		return xtable.New(context.Background(), nil, nil, opts...)
+		return xtable.New(nil, nil, opts...)
 	}
 	newQueryConn := func(opts ...xquery.Option) *xquery.Conn {
-		return xquery.New(context.Background(), nil, opts...)
+		return xquery.New(nil, opts...)
 	}
 	compareConfigs := func(t *testing.T, lhs, rhs *config.Config) {
 		require.Equal(t, lhs.Secure(), rhs.Secure())
@@ -72,6 +72,7 @@ func TestParse(t *testing.T) {
 			},
 			connectorOpts: []xsql.Option{
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -85,6 +86,7 @@ func TestParse(t *testing.T) {
 			connectorOpts: []xsql.Option{
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -99,6 +101,7 @@ func TestParse(t *testing.T) {
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
 				xsql.WithQueryBind(bind.NumericArgs{}),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -113,6 +116,7 @@ func TestParse(t *testing.T) {
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
 				xsql.WithQueryBind(bind.PositionalArgs{}),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -127,6 +131,7 @@ func TestParse(t *testing.T) {
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
 				xsql.WithQueryBind(bind.AutoDeclare{}),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -140,6 +145,7 @@ func TestParse(t *testing.T) {
 			connectorOpts: []xsql.Option{
 				xsql.WithDefaultQueryMode(xtable.ScriptingQueryMode),
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -155,6 +161,7 @@ func TestParse(t *testing.T) {
 				xsql.WithQueryBind(bind.TablePathPrefix("path/to/tables")),
 				xsql.WithQueryBind(bind.PositionalArgs{}),
 				xsql.WithQueryBind(bind.AutoDeclare{}),
+				xsql.WithQueryService(false),
 			},
 			err: nil,
 		},
@@ -172,6 +179,30 @@ func TestParse(t *testing.T) {
 			err: nil,
 		},
 		{
+			dsn: "grpc://localhost:2135/local?go_default_idempotent=true",
+			opts: []config.Option{
+				config.WithSecure(false),
+				config.WithEndpoint("localhost:2135"),
+				config.WithDatabase("/local"),
+			},
+			connectorOpts: []xsql.Option{
+				xsql.WithDefaultIdempotent(true),
+			},
+			err: nil,
+		},
+		{
+			dsn: "grpc://localhost:2135/local?go_default_idempotent=false",
+			opts: []config.Option{
+				config.WithSecure(false),
+				config.WithEndpoint("localhost:2135"),
+				config.WithDatabase("/local"),
+			},
+			connectorOpts: []xsql.Option{
+				xsql.WithDefaultIdempotent(false),
+			},
+			err: nil,
+		},
+		{
 			dsn: "grpc://localhost:2135/local?query_mode=scripting&go_query_bind=positional,declare,wide_time_types", //nolint:lll
 			opts: []config.Option{
 				config.WithSecure(false),
@@ -183,6 +214,19 @@ func TestParse(t *testing.T) {
 				xsql.WithQueryBind(bind.PositionalArgs{}),
 				xsql.WithQueryBind(bind.AutoDeclare{}),
 				xsql.WithQueryBind(bind.WideTimeTypes(true)),
+				xsql.WithQueryService(false),
+			},
+			err: nil,
+		},
+		{
+			dsn: "grpc://localhost:2135/local?prefetch_query_result_parts=3",
+			opts: []config.Option{
+				config.WithSecure(false),
+				config.WithEndpoint("localhost:2135"),
+				config.WithDatabase("/local"),
+			},
+			connectorOpts: []xsql.Option{
+				xsql.WithQueryOptions(xquery.WithResponsePartPrefetch(3)),
 			},
 			err: nil,
 		},
@@ -213,6 +257,18 @@ func TestParse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseInvalidPrefetchQueryResultParts(t *testing.T) {
+	_, err := parseConnectionString("grpc://localhost:2135/local?prefetch_query_result_parts=bad")
+	require.Error(t, err)
+	require.ErrorContains(t, err, "invalid prefetch_query_result_parts: bad")
+}
+
+func TestParseInvalidDefaultIdempotent(t *testing.T) {
+	_, err := parseConnectionString("grpc://localhost:2135/local?go_default_idempotent=bad")
+	require.Error(t, err)
+	require.ErrorContains(t, err, "invalid go_default_idempotent: bad")
 }
 
 func TestExtractTablePathPrefixFromBinderName(t *testing.T) {

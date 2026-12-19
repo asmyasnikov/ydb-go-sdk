@@ -9,28 +9,74 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
 
-type data struct {
-	columns []*Ydb.Column
-	values  []*Ydb.Value
+type DirectRow interface {
+	ScanColumn(column int, dst any) error
+	ColumnValue(column int) value.Value
 }
 
-func Data(columns []*Ydb.Column, values []*Ydb.Value) *data {
-	return &data{
+type Data struct {
+	columns       []*Ydb.Column
+	values        []*Ydb.Value
+	decodedValues []value.Value
+	direct        DirectRow
+}
+
+func NewData(columns []*Ydb.Column, values []*Ydb.Value) *Data {
+	return &Data{
 		columns: columns,
 		values:  values,
 	}
 }
 
-func (s data) seekByName(name string) (value.Value, error) {
-	for i := range s.columns {
-		if s.columns[i].GetName() == name {
-			return value.FromYDB(s.columns[i].GetType(), s.values[i]), nil
+func NewDecodedData(columns []*Ydb.Column, values []value.Value) *Data {
+	return &Data{columns: columns, decodedValues: values}
+}
+
+func NewDirectData(columns []*Ydb.Column, direct DirectRow) *Data {
+	return &Data{columns: columns, direct: direct}
+}
+
+func (d *Data) columnIndex(name string) (int, error) {
+	if indexed, ok := d.direct.(interface{ ColumnIndex(name string) (int, bool) }); ok {
+		if index, found := indexed.ColumnIndex(name); found {
+			return index, nil
+		}
+	} else {
+		for index, column := range d.columns {
+			if column.GetName() == name {
+				return index, nil
+			}
 		}
 	}
 
-	return nil, xerrors.WithStackTrace(fmt.Errorf("'%s': %w", name, ErrColumnsNotFoundInRow))
+	return 0, xerrors.WithStackTrace(fmt.Errorf("'%s': %w", name, ErrColumnsNotFoundInRow))
 }
 
-func (s data) seekByIndex(idx int) value.Value {
-	return value.FromYDB(s.columns[idx].GetType(), s.values[idx])
+func (d *Data) scanByIndex(index int, dst any) error {
+	if d.direct != nil {
+		return d.direct.ScanColumn(index, dst)
+	}
+
+	return value.CastTo(d.seekByIndex(index), dst)
+}
+
+func (d *Data) seekByIndex(idx int) value.Value {
+	if d.direct != nil {
+		return d.direct.ColumnValue(idx)
+	}
+	if d.decodedValues != nil {
+		return d.decodedValues[idx]
+	}
+
+	return value.FromYDB(d.columns[idx].GetType(), d.values[idx])
+}
+
+func (d *Data) Values() []value.Value {
+	values := make([]value.Value, len(d.columns))
+
+	for idx := range values {
+		values[idx] = d.seekByIndex(idx)
+	}
+
+	return values
 }

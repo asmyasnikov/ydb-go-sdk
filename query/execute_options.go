@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
@@ -57,10 +58,47 @@ func WithStatsMode(mode options.StatsMode, callback func(Stats)) ExecuteOption {
 	return options.WithStatsMode(mode, callback)
 }
 
+// WithCommitTimestamp calls callback after a successful ExecuteQuery stream
+// finishes with a commit timestamp. The callback is not called when the server
+// omits the timestamp or execution fails.
+func WithCommitTimestamp(callback func(*VirtualTimestamp)) ExecuteOption {
+	return options.WithCommitTimestamp(callback)
+}
+
+// WithIssuesHandler is the option which helps collect issues generated during query execution
+// May be more than one call of callback during query execution
+func WithIssuesHandler(callback func(issues []*Ydb_Issue.IssueMessage)) ExecuteOption {
+	return options.WithIssuesHandler(callback)
+}
+
 // WithResponsePartLimitSizeBytes limit size of each part (data portion) in stream for query service resoponse
 // it isn't limit total size of answer
 func WithResponsePartLimitSizeBytes(size int64) ExecuteOption {
 	return options.WithResponsePartLimitSizeBytes(size)
+}
+
+// WithResponsePartPrefetch configures how many ExecuteQuery response parts the
+// client reads ahead of application consumption on streamed response-part
+// readers that support prefetching. Values above zero enable a small buffer
+// and a background reader so gRPC Recv can overlap with CPU work between
+// reads. Zero disables prefetch. The default is 0 (no prefetch).
+//
+// Note: this option is not applied uniformly by every ExecuteQuery-based API.
+// It affects only response consumers that use the response-part streaming path
+// with prefetch support; other consumers may ignore it.
+func WithResponsePartPrefetch(parts int) ExecuteOption {
+	return options.WithResponsePartPrefetch(parts)
+}
+
+// WithConcurrentResultSets is deprecated and has no effect.
+//
+// Client.Query always enables concurrent result sets internally because it materializes the full response.
+// Session, transaction, and other streaming query paths always use sequential result set delivery
+// (`concurrent_result_sets=false` on the wire); the deprecated option no longer changes that behavior.
+//
+// Deprecated: WithConcurrentResultSets is deprecated and has no effect.
+func WithConcurrentResultSets(bool) ExecuteOption {
+	return options.Nop()
 }
 
 func WithCallOptions(opts ...grpc.CallOption) ExecuteOption {

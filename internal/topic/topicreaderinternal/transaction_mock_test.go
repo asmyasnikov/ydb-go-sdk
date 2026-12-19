@@ -16,12 +16,15 @@ func newMockTransactionWrapper(sessionID, transactinID string) *mockTransaction 
 	}
 }
 
-type mockTransaction struct { //nolint:maligned
+type mockTransaction struct {
 	tx.Identifier
+
 	materializedID tx.Identifier
 	materialized   bool
 	sessionID      string
+	nodeID         uint32
 	onCompleted    []tx.OnTransactionCompletedFunc
+	onBeforeCommit []tx.OnTransactionBeforeCommit
 	RolledBack     bool
 }
 
@@ -36,7 +39,12 @@ func (m *mockTransaction) SessionID() string {
 	return m.sessionID
 }
 
+func (m *mockTransaction) NodeID() uint32 {
+	return m.nodeID
+}
+
 func (m *mockTransaction) OnBeforeCommit(f tx.OnTransactionBeforeCommit) {
+	m.onBeforeCommit = append(m.onBeforeCommit, f)
 }
 
 func (m *mockTransaction) OnCompleted(f tx.OnTransactionCompletedFunc) {

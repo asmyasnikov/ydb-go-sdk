@@ -3,26 +3,79 @@ package value
 import (
 	"database/sql/driver"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/decimal"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/decimal"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 )
 
 const (
 	decimalPrecision uint32 = 22
 	decimalScale     uint32 = 9
 )
+
+// castToDerivedType attempts to cast a value to a derived type using reflection.
+//
+// This function is called from the default case of each Value.castTo method when
+// the standard type assertions fail. It handles conversion to derived types
+// (type aliases) that have the same underlying kind as the source value.
+//
+// Example: If srcValue is int32(42) and dst is *testInt32 (where testInt32 is
+// defined as `type testInt32 int32`), this function will successfully convert
+// the value.
+//
+// Limitations:
+//   - dst must be a pointer to the target type
+//   - The source and destination must have the same underlying kind
+//   - For slices, only []byte-derived types are supported
+//
+// Returns ErrCannotCast if the conversion is not possible.
+func castToDerivedType(srcValue any, dst any) error {
+	dstValue := reflect.ValueOf(dst)
+	if dstValue.Kind() != reflect.Pointer {
+		return ErrCannotCast
+	}
+
+	dstType := dstValue.Type().Elem()
+	dstKind := dstType.Kind()
+
+	// Get source type and kind - optimize by getting type from value if possible
+	srcType := reflect.TypeOf(srcValue)
+	srcKind := srcType.Kind()
+
+	// Special handling for slices (e.g., []byte -> testBytes where testBytes is []byte)
+	if srcKind == reflect.Slice && dstKind == reflect.Slice {
+		if dstType.Elem().Kind() == reflect.Uint8 {
+			srcVal := reflect.ValueOf(srcValue)
+			dstValue.Elem().Set(srcVal.Convert(dstType))
+
+			return nil
+		}
+	}
+
+	// For other types, check if underlying kinds match
+	if srcKind == dstKind {
+		srcVal := reflect.ValueOf(srcValue)
+		dstValue.Elem().Set(srcVal.Convert(dstType))
+
+		return nil
+	}
+
+	return ErrCannotCast
+}
 
 type Value interface {
 	Type() types.Type
@@ -61,22 +114,18 @@ func FromYDB(t *Ydb.Type, v *Ydb.Value) Value {
 }
 
 func nullValueFromYDB(x *Ydb.Value, t types.Type) (_ Value, ok bool) {
-	for {
-		switch xx := x.GetValue().(type) {
-		case *Ydb.Value_NestedValue:
-			x = xx.NestedValue
-		case *Ydb.Value_NullFlagValue:
-			switch tt := t.(type) {
-			case types.Optional:
-				return NullValue(tt.InnerType()), true
-			case types.Void:
-				return VoidValue(), true
-			default:
-				return nil, false
-			}
+	switch x.GetValue().(type) {
+	case *Ydb.Value_NullFlagValue:
+		switch tt := t.(type) {
+		case types.Optional:
+			return NullValue(tt.InnerType()), true
+		case types.Void:
+			return VoidValue(), true
 		default:
 			return nil, false
 		}
+	default:
+		return nil, false
 	}
 }
 
@@ -171,6 +220,15 @@ func primitiveValueFromYDB(t types.Primitive, v *Ydb.Value) (Value, error) {
 	case types.TzTimestamp:
 		return TzTimestampValue(v.GetTextValue()), nil
 
+	case types.TzDate32:
+		return tzDate32Value(v.GetTextValue()), nil
+
+	case types.TzDatetime64:
+		return tzDatetime64Value(v.GetTextValue()), nil
+
+	case types.TzTimestamp64:
+		return tzTimestamp64Value(v.GetTextValue()), nil
+
 	case types.Bytes:
 		return BytesValue(v.GetBytesValue()), nil
 
@@ -197,7 +255,7 @@ func fromYDB(t *Ydb.Type, v *Ydb.Value) (Value, error) {
 		return VoidValue(), nil
 
 	case types.Null:
-		return NullValue(tt), nil
+		return LiteralNullValue(), nil
 
 	case *types.Decimal:
 		return DecimalValue(BigEndianUint128(v.GetHigh_128(), v.GetLow_128()), ttt.Precision(), ttt.Scale()), nil
@@ -208,21 +266,37 @@ func fromYDB(t *Ydb.Type, v *Ydb.Value) (Value, error) {
 			panic(fmt.Sprintf("unsupported type conversion from %T to *Ydb.Type_OptionalType", tt))
 		}
 		t = tt.OptionalType.GetItem()
-		if nestedValue, ok := v.GetValue().(*Ydb.Value_NestedValue); ok {
+		if nestedValue, ok := v.GetValue().(*Ydb.Value_NestedValue); ok &&
+			(terminalNull(v) || !variantPayload(ttt.InnerType())) {
 			return OptionalValue(FromYDB(t, nestedValue.NestedValue)), nil
 		}
 
 		return OptionalValue(FromYDB(t, v)), nil
 
+	case *types.Tagged:
+		return &taggedValue{
+			t:     ttt,
+			value: FromYDB(ttt.InnerType().ToYDB(), v),
+		}, nil
+
+	case types.EmptyList:
+		return ListValue(), nil
+
+	case types.EmptyDict:
+		return DictValue(), nil
+
 	case *types.List:
-		return ListValue(func() []Value {
+		vv := ListValue(func() []Value {
 			vv := make([]Value, len(v.GetItems()))
 			for i, vvv := range v.GetItems() {
 				vv[i] = FromYDB(ttt.ItemType().ToYDB(), vvv)
 			}
 
 			return vv
-		}()...), nil
+		}()...)
+		vv.t = ttt
+
+		return vv, nil
 
 	case *types.Tuple:
 		return TupleValue(func() []Value {
@@ -248,7 +322,7 @@ func fromYDB(t *Ydb.Type, v *Ydb.Value) (Value, error) {
 		}()...), nil
 
 	case *types.Dict:
-		return DictValue(func() []DictValueField {
+		vv := DictValue(func() []DictValueField {
 			vv := make([]DictValueField, len(v.GetPairs()))
 			for i, vvv := range v.GetPairs() {
 				vv[i] = DictValueField{
@@ -258,17 +332,23 @@ func fromYDB(t *Ydb.Type, v *Ydb.Value) (Value, error) {
 			}
 
 			return vv
-		}()...), nil
+		}()...)
+		vv.t = ttt
+
+		return vv, nil
 
 	case *types.Set:
-		return SetValue(func() []Value {
+		vv := SetValue(func() []Value {
 			vv := make([]Value, len(v.GetPairs()))
 			for i, vvv := range v.GetPairs() {
 				vv[i] = FromYDB(ttt.ItemType().ToYDB(), vvv.GetKey())
 			}
 
 			return vv
-		}()...), nil
+		}()...)
+		vv.t = ttt
+
+		return vv, nil
 
 	case *types.VariantStruct:
 
@@ -303,6 +383,10 @@ func fromYDB(t *Ydb.Type, v *Ydb.Value) (Value, error) {
 		), nil
 
 	case *types.PgType:
+		if _, null := v.GetValue().(*Ydb.Value_NullFlagValue); null {
+			return PgNullValue(ttt.OID), nil
+		}
+
 		return &pgValue{
 			t: types.PgType{
 				OID: ttt.OID,
@@ -332,6 +416,11 @@ func (v boolValue) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType(bool(v), dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -470,7 +559,8 @@ func Date32Value(v int32) date32Value {
 }
 
 func Date32ValueFromTime(t time.Time) date32Value {
-	return date32Value(uint64(t.Unix() / 24 / 60 / 60))
+	// floor, not truncation: a time before the epoch belongs to the earlier day
+	return date32Value(math.Floor(float64(t.Unix()) / 24 / 60 / 60))
 }
 
 type datetimeValue uint32
@@ -498,6 +588,13 @@ func (v datetimeValue) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types from time.Time via castToDerivedType
+		// First convert datetimeValue to time.Time, then use castToDerivedType
+		dt := DatetimeToTime(uint32(v))
+		if err := castToDerivedType(dt, dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -579,35 +676,25 @@ func Datetime64ValueFromTime(t time.Time) datetime64Value {
 	return datetime64Value(t.Unix())
 }
 
-var _ DecimalValuer = (*decimalValue)(nil)
+var _ decimal.Interface = (*decimalValue)(nil)
 
 type decimalValue struct {
 	value     [16]byte
 	innerType *types.Decimal
 }
 
-func (v *decimalValue) Value() [16]byte {
-	return v.value
-}
-
-func (v *decimalValue) Precision() uint32 {
-	return v.innerType.Precision()
-}
-
-func (v *decimalValue) Scale() uint32 {
-	return v.innerType.Scale()
-}
-
-type DecimalValuer interface {
-	Value() [16]byte
-	Precision() uint32
-	Scale() uint32
+func (v *decimalValue) Decimal() (bytes [16]byte, precision uint32, scale uint32) {
+	return v.value, v.innerType.Precision(), v.innerType.Scale()
 }
 
 func (v *decimalValue) castTo(dst any) error {
 	switch dstValue := dst.(type) {
 	case *driver.Value:
 		*dstValue = v
+
+		return nil
+	case *decimal.Decimal:
+		*dstValue = *decimal.ToDecimal(v)
 
 		return nil
 	default:
@@ -624,7 +711,16 @@ func (v *decimalValue) Yql() string {
 	buffer.WriteString(v.innerType.Name())
 	buffer.WriteByte('(')
 	buffer.WriteByte('"')
-	s := decimal.FromBytes(v.value[:], v.innerType.Precision(), v.innerType.Scale()).String()
+	x := decimal.FromBytes(v.value[:], v.innerType.Precision())
+	if x.Sign() < 0 {
+		// the sign is not a digit: write it first and pad only the digits
+		buffer.WriteByte('-')
+		x.Neg(x)
+	}
+	s := x.String()
+	if len(s) < int(v.innerType.Scale()) {
+		s = strings.Repeat("0", int(v.innerType.Scale())-len(s)) + s
+	}
 	buffer.WriteString(s[:len(s)-int(v.innerType.Scale())] + "." + s[len(s)-int(v.innerType.Scale()):])
 	buffer.WriteByte('"')
 	buffer.WriteByte(',')
@@ -655,7 +751,7 @@ func (v *decimalValue) toYDB() *Ydb.Value {
 }
 
 func DecimalValueFromBigInt(v *big.Int, precision, scale uint32) *decimalValue {
-	b := decimal.BigIntToByte(v, precision, scale)
+	b := decimal.BigIntToByte(v, precision)
 
 	return DecimalValue(b, precision, scale)
 }
@@ -793,6 +889,11 @@ func (v *doubleValue) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType(v.value, dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -977,7 +1078,7 @@ func (v int8Value) castTo(dst any) error {
 }
 
 func (v int8Value) Yql() string {
-	return strconv.FormatUint(uint64(v), 10) + "t"
+	return strconv.FormatInt(int64(v), 10) + "t"
 }
 
 func (int8Value) Type() types.Type {
@@ -1041,7 +1142,7 @@ func (v int16Value) castTo(dst any) error {
 }
 
 func (v int16Value) Yql() string {
-	return strconv.FormatUint(uint64(v), 10) + "s"
+	return strconv.FormatInt(int64(v), 10) + "s"
 }
 
 func (int16Value) Type() types.Type {
@@ -1100,6 +1201,11 @@ func (v int32Value) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType(int32(v), dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -1161,7 +1267,7 @@ func (v int64Value) castTo(dst any) error {
 }
 
 func (v int64Value) Yql() string {
-	return strconv.FormatUint(uint64(v), 10) + "l"
+	return strconv.FormatInt(int64(v), 10) + "l"
 }
 
 func (int64Value) Type() types.Type {
@@ -1216,7 +1322,7 @@ func (v intervalValue) Yql() string {
 		d = -d
 	}
 	buffer.WriteByte('P')
-	//nolint:gomnd
+	//nolint:mnd
 	if days := d / time.Hour / 24; days > 0 {
 		d -= days * time.Hour * 24 //nolint:durationcheck
 		buffer.WriteString(strconv.FormatInt(int64(days), 10))
@@ -1303,7 +1409,7 @@ func (v interval64Value) Yql() string {
 		d = -d
 	}
 	buffer.WriteByte('P')
-	//nolint:gomnd
+	//nolint:mnd
 	if days := d / time.Hour / 24; days > 0 {
 		d -= days * time.Hour * 24 //nolint:durationcheck
 		buffer.WriteString(strconv.FormatInt(int64(days), 10))
@@ -1351,7 +1457,7 @@ func Interval64Value(v int64) interval64Value {
 }
 
 func Interval64ValueFromDuration(v time.Duration) interval64Value {
-	return interval64Value(durationToNanoseconds(v))
+	return interval64Value(durationToMicroseconds(v))
 }
 
 type jsonValue string
@@ -1364,6 +1470,16 @@ func (v jsonValue) castTo(dst any) error {
 		return nil
 	case *[]byte:
 		*vv = xstring.ToBytes(string(v))
+
+		return nil
+	case json.Unmarshaler:
+		err := vv.UnmarshalJSON(xstring.ToBytes(string(v)))
+		if err != nil {
+			return xerrors.WithStackTrace(fmt.Errorf(
+				"%w '%s(%+v)' to '%T' destination: %w",
+				ErrCannotCast, v.Type().Yql(), v, vv, err,
+			))
+		}
 
 		return nil
 	default:
@@ -1394,6 +1510,10 @@ func JSONValue(v string) jsonValue {
 	return jsonValue(v)
 }
 
+func JSONValueFromBytes(v []byte) jsonValue {
+	return jsonValue(xstring.FromBytes(v))
+}
+
 type jsonDocumentValue string
 
 func (v jsonDocumentValue) castTo(dst any) error {
@@ -1408,6 +1528,16 @@ func (v jsonDocumentValue) castTo(dst any) error {
 		return nil
 	case *[]byte:
 		*vv = xstring.ToBytes(string(v))
+
+		return nil
+	case json.Unmarshaler:
+		err := vv.UnmarshalJSON(xstring.ToBytes(string(v)))
+		if err != nil {
+			return xerrors.WithStackTrace(fmt.Errorf(
+				"%w '%s(%+v)' to '%T' destination: %w",
+				ErrCannotCast, v.Type().Yql(), v, vv, err,
+			))
+		}
 
 		return nil
 	default:
@@ -1438,6 +1568,10 @@ func JSONDocumentValue(v string) jsonDocumentValue {
 	return jsonDocumentValue(v)
 }
 
+func JSONDocumentValueFromBytes(v []byte) jsonDocumentValue {
+	return jsonDocumentValue(xstring.FromBytes(v))
+}
+
 type listValue struct {
 	t     types.Type
 	items []Value
@@ -1453,7 +1587,7 @@ func (v *listValue) castTo(dst any) error {
 		*dstValue = v
 
 		return nil
-	case interface{}:
+	case any:
 		ptr := reflect.ValueOf(dstValue)
 
 		inner := reflect.Indirect(ptr)
@@ -1473,8 +1607,8 @@ func (v *listValue) castTo(dst any) error {
 		for i, item := range v.ListItems() {
 			if err := item.castTo(inner.Index(i).Addr().Interface()); err != nil {
 				return xerrors.WithStackTrace(fmt.Errorf(
-					"%w '%s(%+v)' to '%T' destination",
-					ErrCannotCast, v.Type().Yql(), v, dstValue,
+					"%w '%s(%+v)' to '%T' destination: %w",
+					ErrCannotCast, v.Type().Yql(), v, dstValue, err,
 				))
 			}
 		}
@@ -1539,8 +1673,9 @@ func ListValue(items ...Value) *listValue {
 }
 
 type pgValue struct {
-	t   types.PgType
-	val string
+	t    types.PgType
+	val  string
+	null bool
 }
 
 func (v pgValue) castTo(dst any) error {
@@ -1562,6 +1697,10 @@ func (v pgValue) Type() types.Type {
 }
 
 func (v pgValue) toYDB() *Ydb.Value {
+	if v.null {
+		return &Ydb.Value{Value: &Ydb.Value_NullFlagValue{}}
+	}
+
 	return &Ydb.Value{
 		Value: &Ydb.Value_TextValue{
 			TextValue: v.val,
@@ -1570,6 +1709,10 @@ func (v pgValue) toYDB() *Ydb.Value {
 }
 
 func (v pgValue) Yql() string {
+	if v.null {
+		return fmt.Sprintf("PgCast(NULL,PgType(%v))", v.t.OID)
+	}
+
 	return fmt.Sprintf(`PgConst("%v", PgType(%v))`, v.val, v.t.OID)
 }
 
@@ -1584,7 +1727,7 @@ func (v *setValue) castTo(dst any) error {
 		*dstValue = v
 
 		return nil
-	case interface{}:
+	case any:
 		ptr := reflect.ValueOf(dstValue)
 
 		inner := reflect.Indirect(ptr)
@@ -1604,8 +1747,8 @@ func (v *setValue) castTo(dst any) error {
 		for i, item := range v.items {
 			if err := item.castTo(inner.Index(i).Addr().Interface()); err != nil {
 				return xerrors.WithStackTrace(fmt.Errorf(
-					"%w '%s(%+v)' to '%T' destination",
-					ErrCannotCast, v.Type().Yql(), v, dstValue,
+					"%w '%s(%+v)' to '%T' destination: %w",
+					ErrCannotCast, v.Type().Yql(), v, dstValue, err,
 				))
 			}
 		}
@@ -1653,6 +1796,8 @@ func (v *setValue) toYDB() *Ydb.Value {
 	return result
 }
 
+func PgNullValue(oid uint32) Value { return pgValue{t: types.PgType{OID: oid}, null: true} }
+
 func PgValue(oid uint32, val string) pgValue {
 	return pgValue{
 		t: types.PgType{
@@ -1689,7 +1834,7 @@ func NullValue(t types.Type) *optionalValue {
 }
 
 type optionalValue struct {
-	innerType types.Type
+	innerType types.Optional
 	value     Value
 }
 
@@ -1703,8 +1848,8 @@ func (v *optionalValue) castTo(dst any) error {
 
 	if inner.Kind() != reflect.Pointer {
 		if v.value == nil {
-			if ptr.CanAddr() {
-				ptr.SetZero()
+			if inner.CanSet() {
+				inner.SetZero()
 			}
 
 			return nil
@@ -1744,21 +1889,42 @@ func (v *optionalValue) Type() types.Type {
 	return v.innerType
 }
 
-func (v *optionalValue) toYDB() *Ydb.Value {
-	if _, opt := v.value.(*optionalValue); opt {
-		return &Ydb.Value{
-			Value: &Ydb.Value_NestedValue{
-				NestedValue: v.value.toYDB(),
-			},
+func terminalNull(v *Ydb.Value) bool {
+	for {
+		switch item := v.GetValue().(type) {
+		case *Ydb.Value_NullFlagValue:
+			return true
+		case *Ydb.Value_NestedValue:
+			v = item.NestedValue
+		default:
+			return false
 		}
 	}
-	if v.value != nil {
-		return v.value.toYDB()
+}
+
+func variantPayload(t types.Type) bool {
+	switch t := t.(type) {
+	case *types.VariantTuple, *types.VariantStruct:
+		return true
+	case types.Optional:
+		return variantPayload(t.InnerType())
+	case *types.Tagged:
+		return variantPayload(t.InnerType())
+	default:
+		return false
+	}
+}
+
+func (v *optionalValue) toYDB() *Ydb.Value {
+	if v.value == nil {
+		return &Ydb.Value{Value: &Ydb.Value_NullFlagValue{}}
+	}
+	inner := v.value.toYDB()
+	if terminalNull(inner) {
+		return &Ydb.Value{Value: &Ydb.Value_NestedValue{NestedValue: inner}}
 	}
 
-	return &Ydb.Value{
-		Value: &Ydb.Value_NullFlagValue{},
-	}
+	return inner
 }
 
 func OptionalValue(v Value) *optionalValue {
@@ -1794,7 +1960,7 @@ func (v *structValue) castTo(dst any) error {
 		*dstValue = v
 
 		return nil
-	case interface{}:
+	case any:
 		ptr := reflect.ValueOf(dst)
 
 		inner := reflect.Indirect(ptr)
@@ -2285,11 +2451,11 @@ func (v uint16Value) castTo(dst any) error {
 
 		return nil
 	case *string:
-		*vv = strconv.FormatInt(int64(v), 10)
+		*vv = strconv.FormatUint(uint64(v), 10)
 
 		return nil
 	case *[]byte:
-		*vv = xstring.ToBytes(strconv.FormatInt(int64(v), 10))
+		*vv = xstring.ToBytes(strconv.FormatUint(uint64(v), 10))
 
 		return nil
 	case *uint64:
@@ -2357,11 +2523,11 @@ func (v uint32Value) castTo(dst any) error {
 
 		return nil
 	case *string:
-		*vv = strconv.FormatInt(int64(v), 10)
+		*vv = strconv.FormatUint(uint64(v), 10)
 
 		return nil
 	case *[]byte:
-		*vv = xstring.ToBytes(strconv.FormatInt(int64(v), 10))
+		*vv = xstring.ToBytes(strconv.FormatUint(uint64(v), 10))
 
 		return nil
 	case *uint64:
@@ -2417,15 +2583,20 @@ func (v uint64Value) castTo(dst any) error {
 
 		return nil
 	case *string:
-		*vv = strconv.FormatInt(int64(v), 10)
+		*vv = strconv.FormatUint(uint64(v), 10)
 
 		return nil
 	case *[]byte:
-		*vv = xstring.ToBytes(strconv.FormatInt(int64(v), 10))
+		*vv = xstring.ToBytes(strconv.FormatUint(uint64(v), 10))
 
 		return nil
 
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType(uint64(v), dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -2470,6 +2641,11 @@ func (v textValue) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType(string(v), dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%q)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,
@@ -2521,6 +2697,41 @@ func (w UUIDIssue1501FixedBytesWrapper) AsBytesSlice() []byte {
 
 func (w UUIDIssue1501FixedBytesWrapper) AsBrokenString() string {
 	return string(w.val[:])
+}
+
+// implement database/sql.Scanner
+func (w *UUIDIssue1501FixedBytesWrapper) Scan(v any) error {
+	var good uuid.UUID
+	var err error
+	switch val := v.(type) {
+	case string:
+		good, err = uuid.Parse(val)
+	case []byte:
+		good, err = uuid.FromBytes(val)
+	default:
+		return xerrors.WithStackTrace(
+			xerrors.Wrap(
+				fmt.Errorf(
+					"ydb: Unsupported source type for convert to UUIDIssue1501FixedBytesWrapper: '%T'",
+					v,
+				),
+			),
+		)
+	}
+	if err != nil {
+		return xerrors.WithStackTrace(
+			xerrors.Wrap(
+				fmt.Errorf(
+					"ydb: Could not convert to UUIDIssue1501FixedBytesWrapper: '%v'",
+					v,
+				),
+			),
+		)
+	}
+
+	w.val = uuidReorderBytesForReadWithBug(good)
+
+	return nil
 }
 
 type uuidValue struct {
@@ -2622,7 +2833,7 @@ func UUIDFromYDBPair(high uint64, low uint64) *uuidValue {
 	return &uuidValue{value: res}
 }
 
-func Uuid(val uuid.UUID) *uuidValue { //nolint:revive,stylecheck
+func Uuid(val uuid.UUID) *uuidValue { //nolint:revive
 	return &uuidValue{value: val}
 }
 
@@ -2908,7 +3119,7 @@ func YSONValue(v []byte) ysonValue {
 	return v
 }
 
-//nolint:funlen
+//nolint:funlen,gocyclo
 func zeroPrimitiveValue(t types.Primitive) Value {
 	switch t {
 	case types.Bool:
@@ -2947,14 +3158,26 @@ func zeroPrimitiveValue(t types.Primitive) Value {
 	case types.Date:
 		return DateValue(0)
 
+	case types.Date32:
+		return Date32Value(0)
+
 	case types.Datetime:
 		return DatetimeValue(0)
+
+	case types.Datetime64:
+		return Datetime64Value(0)
 
 	case types.Timestamp:
 		return TimestampValue(0)
 
+	case types.Timestamp64:
+		return Timestamp64Value(0)
+
 	case types.Interval:
 		return IntervalValue(0)
+
+	case types.Interval64:
+		return Interval64Value(0)
 
 	case types.Text:
 		return TextValue("")
@@ -2969,7 +3192,7 @@ func zeroPrimitiveValue(t types.Primitive) Value {
 		return JSONDocumentValue("")
 
 	case types.DyNumber:
-		return DyNumberValue("")
+		return DyNumberValue("0")
 
 	case types.TzDate:
 		return TzDateValue("")
@@ -2979,6 +3202,15 @@ func zeroPrimitiveValue(t types.Primitive) Value {
 
 	case types.TzTimestamp:
 		return TzTimestampValue("")
+
+	case types.TzDate32:
+		return tzDate32Value("")
+
+	case types.TzDatetime64:
+		return tzDatetime64Value("")
+
+	case types.TzTimestamp64:
+		return tzTimestamp64Value("")
 
 	case types.Bytes:
 		return BytesValue([]byte{})
@@ -2999,10 +3231,10 @@ func ZeroValue(t types.Type) Value {
 	case types.Optional:
 		return NullValue(t.InnerType())
 
-	case *types.Void:
+	case types.Void, *types.Void:
 		return VoidValue()
 
-	case *types.List, *types.EmptyList:
+	case *types.List, types.EmptyList, *types.EmptyList:
 		return &listValue{
 			t: t,
 		}
@@ -3012,9 +3244,9 @@ func ZeroValue(t types.Type) Value {
 		}
 	case *types.Dict:
 		return &dictValue{
-			t: t.ValueType(),
+			t: t,
 		}
-	case *types.EmptyDict:
+	case types.EmptyDict, *types.EmptyDict:
 		return &dictValue{
 			t: t,
 		}
@@ -3066,6 +3298,11 @@ func (v bytesValue) castTo(dst any) error {
 
 		return nil
 	default:
+		// Try to handle derived types via reflection
+		if err := castToDerivedType([]byte(v), dst); err == nil {
+			return nil
+		}
+
 		return xerrors.WithStackTrace(fmt.Errorf(
 			"%w '%s(%+v)' to '%T' destination",
 			ErrCannotCast, v.Type().Yql(), v, vv,

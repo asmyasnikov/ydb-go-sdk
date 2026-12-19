@@ -2,10 +2,11 @@ package query
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"runtime/pprof"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,11 +14,15 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/closer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	balancerContext "github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/pool"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -34,33 +39,42 @@ type (
 		closer.Closer
 		pool.Item
 
-		Done() <-chan struct{}
 		SetStatus(code Status)
 	}
 	sessionCore struct {
-		cc     grpc.ClientConnInterface
-		Client Ydb_Query_V1.QueryServiceClient
-		Trace  *trace.Query
-		done   chan struct{}
+		cc                grpc.ClientConnInterface
+		protoWireDecoding bool
+		Client            Ydb_Query_V1.QueryServiceClient
+		Trace             *trace.Query
+		closed            atomic.Bool
+		closedReported    atomic.Bool
 
 		deleteTimeout  time.Duration
 		id             string
 		nodeID         uint32
+		poolName       string
 		status         atomic.Uint32
 		onChangeStatus []func(status Status)
-		closeOnce      func()
+		onNodeShutdown func(cause error)
+		cancelAttach   context.CancelFunc
+
+		registerCloseCancel func(context.CancelFunc) func()
 	}
 )
 
-func (core *sessionCore) Done() <-chan struct{} {
-	return core.done
-}
-
 func (core *sessionCore) ID() string {
+	if core == nil {
+		return ""
+	}
+
 	return core.id
 }
 
 func (core *sessionCore) NodeID() uint32 {
+	if core == nil {
+		return 0
+	}
+
 	return core.nodeID
 }
 
@@ -82,11 +96,27 @@ func (core *sessionCore) SetStatus(status Status) {
 }
 
 func (core *sessionCore) Status() string {
-	select {
-	case <-core.done:
+	if core == nil {
+		return StatusUnknown.String()
+	}
+
+	if core.closed.Load() {
 		return StatusClosed.String()
-	default:
-		return core.statusCode().String()
+	}
+
+	return core.statusCode().String()
+}
+
+func (core *sessionCore) checkCloseHint(md metadata.MD) {
+	for header, values := range md {
+		if header != meta.HeaderServerHints {
+			continue
+		}
+		for _, hint := range values {
+			if hint == meta.HintSessionClose {
+				core.SetStatus(StatusClosing)
+			}
+		}
 	}
 }
 
@@ -95,6 +125,12 @@ type Option func(*sessionCore)
 func WithConn(cc grpc.ClientConnInterface) Option {
 	return func(c *sessionCore) {
 		c.cc = cc
+	}
+}
+
+func withProtoWireDecoding(enabled bool) Option {
+	return func(c *sessionCore) {
+		c.protoWireDecoding = enabled
 	}
 }
 
@@ -110,9 +146,21 @@ func WithDeleteTimeout(deleteTimeout time.Duration) Option {
 	}
 }
 
+func WithPoolName(name string) Option {
+	return func(c *sessionCore) {
+		c.poolName = name
+	}
+}
+
 func WithTrace(t *trace.Query) Option {
 	return func(c *sessionCore) {
-		c.Trace = c.Trace.Compose(t)
+		c.Trace = gtrace.Compose(c.Trace, t)
+	}
+}
+
+func WithRegisterCloseCancel(register func(context.CancelFunc) func()) Option {
+	return func(c *sessionCore) {
+		c.registerCloseCancel = register
 	}
 }
 
@@ -122,7 +170,6 @@ func Open(
 	core := &sessionCore{
 		Client: client,
 		Trace:  &trace.Query{},
-		done:   make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -131,7 +178,7 @@ func Open(
 		}
 	}
 
-	onDone := trace.QueryOnSessionCreate(core.Trace, &ctx,
+	onDone := gtrace.QueryOnSessionCreate(core.Trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.Open"),
 	)
 	defer func() {
@@ -142,7 +189,10 @@ func Open(
 		}
 	}()
 
-	response, err := client.CreateSession(ctx, &Ydb_Query.CreateSessionRequest{})
+	response, err := client.CreateSession(
+		balancer.BanOnSessionCreate(ctx),
+		&Ydb_Query.CreateSessionRequest{},
+	)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -150,9 +200,12 @@ func Open(
 	if core.cc != nil {
 		core.Client = Ydb_Query_V1.NewQueryServiceClient(
 			conn.WithContextModifier(core.cc, func(ctx context.Context) context.Context {
-				return balancerContext.WithNodeID(ctx, core.NodeID())
+				return meta.WithTrailerCallback(balancerContext.WithNodeID(ctx, core.NodeID()), core.checkCloseHint)
 			}),
 		)
+		if core.protoWireDecoding {
+			core.Client = WireQueryClient(core.Client)
+		}
 	}
 
 	core.id = response.GetSessionId()
@@ -170,7 +223,7 @@ func Open(
 }
 
 func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
-	onDone := trace.QueryOnSessionAttach(core.Trace, &ctx,
+	onDone := gtrace.QueryOnSessionAttach(core.Trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*sessionCore).attach"),
 		core,
 	)
@@ -178,7 +231,7 @@ func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
 		onDone(finalErr)
 	}()
 
-	attachCtx, cancelAttach := xcontext.WithDone(xcontext.ValueOnly(ctx), core.done)
+	attachCtx, cancelAttach := context.WithCancel(xcontext.ValueOnly(ctx))
 	defer func() {
 		if finalErr != nil {
 			cancelAttach()
@@ -192,15 +245,24 @@ func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
 		return xerrors.WithStackTrace(err)
 	}
 
-	_, err = attachStream.Recv()
+	msg, err := attachStream.Recv()
 	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
 
-	core.closeOnce = sync.OnceFunc(func() {
-		defer close(core.done)
-		defer cancelAttach()
-	})
+	switch {
+	case msg.GetSessionShutdown() != nil:
+		return xerrors.WithStackTrace(errSessionShutdownHint)
+	case msg.GetNodeShutdown() != nil:
+		conn.Ban(attachStream.Context(), errNodeShutdownHint)
+
+		return xerrors.WithStackTrace(errNodeShutdownHint)
+	}
+
+	core.cancelAttach = cancelAttach
+	core.onNodeShutdown = func(cause error) {
+		conn.Ban(attachStream.Context(), cause)
+	}
 
 	if markGoroutineWithLabelNodeIDForAttachStream {
 		pprof.Do(ctx, pprof.Labels(
@@ -217,36 +279,58 @@ func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
 
 func (core *sessionCore) listenAttachStream(attachStream Ydb_Query_V1.QueryService_AttachSessionClient) {
 	for core.IsAlive() {
-		if _, recvErr := attachStream.Recv(); recvErr != nil {
-			core.closeOnce()
+		msg, recvErr := attachStream.Recv()
+		if recvErr != nil {
+			if !core.closed.Load() && core.poolName != "" && core.closedReported.CompareAndSwap(false, true) {
+				if errors.Is(recvErr, io.EOF) {
+					gtrace.QueryOnSessionClosed(core.Trace, core.poolName, "attach_closed")
+				} else {
+					gtrace.QueryOnSessionClosed(core.Trace, core.poolName, "transport_error")
+				}
+			}
+			core.releaseSession()
+
+			return
+		}
+
+		if msg.GetSessionShutdown() != nil {
+			if !core.closed.Load() && core.poolName != "" && core.closedReported.CompareAndSwap(false, true) {
+				gtrace.QueryOnSessionClosed(core.Trace, core.poolName, "session_shutdown")
+			}
+			core.releaseSession()
+
+			return
+		}
+		if msg.GetNodeShutdown() != nil {
+			core.onNodeShutdown(errNodeShutdownHint)
+			if !core.closed.Load() && core.poolName != "" && core.closedReported.CompareAndSwap(false, true) {
+				gtrace.QueryOnSessionClosed(core.Trace, core.poolName, "node_shutdown")
+			}
+			core.releaseSession()
 
 			return
 		}
 	}
 }
 
-func (core *sessionCore) deleteSession(ctx context.Context) (finalErr error) {
-	onDone := trace.QueryOnSessionDelete(core.Trace, &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*sessionCore).deleteSession"),
-		core,
-	)
-	defer func() {
-		onDone(finalErr)
-	}()
+type deleteSessionClient interface {
+	DeleteSession(
+		ctx context.Context, in *Ydb_Query.DeleteSessionRequest, opts ...grpc.CallOption,
+	) (*Ydb_Query.DeleteSessionResponse, error)
+}
 
-	if d := core.deleteTimeout; d > 0 {
+func deleteSession(ctx context.Context,
+	client deleteSessionClient, sessionID string, deleteTimeout time.Duration,
+) (finalErr error) {
+	if d := deleteTimeout; d > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = xcontext.WithTimeout(ctx, d)
 		defer cancel()
 	}
 
-	if err := ctx.Err(); err != nil {
-		return xerrors.WithStackTrace(err)
-	}
-
-	_, err := core.Client.DeleteSession(ctx,
+	_, err := client.DeleteSession(ctx,
 		&Ydb_Query.DeleteSessionRequest{
-			SessionId: core.id,
+			SessionId: sessionID,
 		},
 	)
 	if err != nil {
@@ -256,31 +340,70 @@ func (core *sessionCore) deleteSession(ctx context.Context) (finalErr error) {
 	return nil
 }
 
-func (core *sessionCore) IsAlive() bool {
-	select {
-	case <-core.done:
-		return false
-	default:
-		return IsAlive(Status(core.status.Load()))
-	}
-}
+func (core *sessionCore) deleteSession(ctx context.Context) (finalErr error) {
+	onDone := gtrace.QueryOnSessionDelete(core.Trace, &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*sessionCore).deleteSession"),
+		core,
+	)
+	defer func() {
+		onDone(finalErr)
+	}()
 
-func (core *sessionCore) Close(ctx context.Context) (err error) {
-	defer core.closeOnce()
+	if err := ctx.Err(); err != nil {
+		if core.registerCloseCancel != nil {
+			deleteCtx, cancelDelete := xcontext.WithCancel(xcontext.ValueOnly(ctx))
+			unregister := core.registerCloseCancel(cancelDelete)
+			go func() {
+				defer func() {
+					cancelDelete()
+					unregister()
+				}()
 
-	select {
-	case <-core.done:
-		return nil
-	default:
-		core.SetStatus(StatusClosing)
-		defer core.SetStatus(StatusClosed)
-
-		if err = core.deleteSession(ctx); err != nil {
-			return xerrors.WithStackTrace(err)
+				_ = deleteSession(deleteCtx, core.Client, core.id, core.deleteTimeout)
+			}()
 		}
+
+		return nil
+	}
+
+	if err := deleteSession(ctx, core.Client, core.id, core.deleteTimeout); err != nil {
+		return xerrors.WithStackTrace(err)
 	}
 
 	return nil
+}
+
+func (core *sessionCore) IsAlive() bool {
+	if core.closed.Load() {
+		return false
+	}
+
+	return IsAlive(Status(core.status.Load()))
+}
+
+func (core *sessionCore) releaseSession() {
+	if core.cancelAttach != nil {
+		core.cancelAttach()
+	}
+
+	core.SetStatus(StatusClosed)
+}
+
+func (core *sessionCore) Close(ctx context.Context) (err error) {
+	if !core.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	core.SetStatus(StatusClosing)
+
+	err = core.deleteSession(ctx)
+	if err != nil {
+		err = xerrors.WithStackTrace(err)
+	}
+
+	core.releaseSession()
+
+	return err
 }
 
 func StatusFromErr(err error) Status {
@@ -289,19 +412,13 @@ func StatusFromErr(err error) Status {
 	}
 
 	switch {
-	case xerrors.IsTransportError(err):
+	case xerrors.IsTransportError(err) && xerrors.MustDeleteTableOrQuerySession(err):
 		return StatusError
-	case xerrors.IsOperationError(err, Ydb.StatusIds_SESSION_BUSY, Ydb.StatusIds_BAD_SESSION):
+	case xerrors.IsOperationError(err, Ydb.StatusIds_SESSION_BUSY):
 		return StatusError
 	case xerrors.IsOperationError(err, Ydb.StatusIds_BAD_SESSION):
 		return StatusClosed
 	default:
 		return StatusUnknown
-	}
-}
-
-func applyStatusByError(s interface{ SetStatus(status Status) }, err error) {
-	if status := StatusFromErr(err); status != StatusUnknown {
-		s.SetStatus(status)
 	}
 }

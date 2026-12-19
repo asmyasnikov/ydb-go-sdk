@@ -1,9 +1,11 @@
 package topictypes
 
 import (
+	"maps"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/clone"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawoptional"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topiclistenerinternal"
@@ -38,6 +40,11 @@ type Consumer struct {
 	SupportedCodecs []Codec
 	ReadFrom        time.Time
 	Attributes      map[string]string
+
+	// AvailabilityPeriod specifies the minimum time period during which messages for this consumer
+	// will not expire due to retention if they aren't committed.
+	// Nil value means the server default will be used.
+	AvailabilityPeriod *time.Duration
 }
 
 // ToRaw public format to internal. Used internally only.
@@ -55,6 +62,12 @@ func (c *Consumer) ToRaw(raw *rawtopic.Consumer) {
 		raw.ReadFrom.HasValue = true
 		raw.ReadFrom.Value = c.ReadFrom
 	}
+
+	if c.AvailabilityPeriod != nil {
+		raw.AvailabilityPeriod.HasValue = true
+		raw.AvailabilityPeriod.Value = *c.AvailabilityPeriod
+	}
+
 	raw.Attributes = c.Attributes
 }
 
@@ -71,6 +84,12 @@ func (c *Consumer) FromRaw(raw *rawtopic.Consumer) {
 
 	if raw.ReadFrom.HasValue {
 		c.ReadFrom = raw.ReadFrom.Value
+	}
+
+	if raw.AvailabilityPeriod.HasValue {
+		c.AvailabilityPeriod = &raw.AvailabilityPeriod.Value
+	} else {
+		c.AvailabilityPeriod = nil
 	}
 }
 
@@ -96,19 +115,80 @@ func (m *MeteringMode) ToRaw(raw *rawtopic.MeteringMode) {
 // PartitionSettings settings of partitions
 type PartitionSettings struct {
 	MinActivePartitions int64
-	PartitionCountLimit int64
+	MaxActivePartitions int64
+	// Deprecated: YDB ignores this field. Use MaxActivePartitions instead.
+	PartitionCountLimit      int64
+	AutoPartitioningSettings AutoPartitioningSettings
 }
 
 // ToRaw convert public format to internal. Used internally only.
 func (s *PartitionSettings) ToRaw(raw *rawtopic.PartitioningSettings) {
 	raw.MinActivePartitions = s.MinActivePartitions
-	raw.PartitionCountLimit = s.PartitionCountLimit
+	raw.MaxActivePartitions = s.MaxActivePartitions
+	s.AutoPartitioningSettings.ToRaw(&raw.AutoPartitioningSettings)
 }
 
 // FromRaw convert internal format to public. Used internally only.
 func (s *PartitionSettings) FromRaw(raw *rawtopic.PartitioningSettings) {
 	s.MinActivePartitions = raw.MinActivePartitions
-	s.PartitionCountLimit = raw.PartitionCountLimit
+	s.MaxActivePartitions = raw.MaxActivePartitions
+	s.PartitionCountLimit = 0
+	s.AutoPartitioningSettings.FromRaw(&raw.AutoPartitioningSettings)
+}
+
+// AutoPartitioningSettings contains settings for automatic partitioning
+type AutoPartitioningSettings struct {
+	AutoPartitioningStrategy           AutoPartitioningStrategy
+	AutoPartitioningWriteSpeedStrategy AutoPartitioningWriteSpeedStrategy
+}
+
+// ToRaw convert public format to internal. Used internally only.
+func (s *AutoPartitioningSettings) ToRaw(raw *rawtopic.AutoPartitioningSettings) {
+	raw.AutoPartitioningStrategy = rawtopic.AutoPartitioningStrategy(s.AutoPartitioningStrategy)
+	raw.AutoPartitioningWriteSpeedStrategy = s.AutoPartitioningWriteSpeedStrategy.ToRaw()
+}
+
+// FromRaw convert internal format to public. Used internally only.
+func (s *AutoPartitioningSettings) FromRaw(raw *rawtopic.AutoPartitioningSettings) {
+	s.AutoPartitioningStrategy = AutoPartitioningStrategy(raw.AutoPartitioningStrategy)
+	s.AutoPartitioningWriteSpeedStrategy.FromRaw(&raw.AutoPartitioningWriteSpeedStrategy)
+}
+
+// AutoPartitioningStrategy defines the strategy for automatic partitioning
+type AutoPartitioningStrategy int32
+
+const (
+	AutoPartitioningStrategyUnspecified    = AutoPartitioningStrategy(rawtopic.AutoPartitioningStrategyUnspecified)
+	AutoPartitioningStrategyDisabled       = AutoPartitioningStrategy(rawtopic.AutoPartitioningStrategyDisabled)
+	AutoPartitioningStrategyScaleUp        = AutoPartitioningStrategy(rawtopic.AutoPartitioningStrategyScaleUp)
+	AutoPartitioningStrategyScaleUpAndDown = AutoPartitioningStrategy(rawtopic.AutoPartitioningStrategyScaleUpAndDown)
+	AutoPartitioningStrategyPaused         = AutoPartitioningStrategy(rawtopic.AutoPartitioningStrategyPaused)
+)
+
+// AutoPartitioningWriteSpeedStrategy contains settings for write speed strategy
+type AutoPartitioningWriteSpeedStrategy struct {
+	StabilizationWindow    time.Duration
+	UpUtilizationPercent   int32
+	DownUtilizationPercent int32
+}
+
+// ToRaw convert public format to internal. Used internally only.
+func (s *AutoPartitioningWriteSpeedStrategy) ToRaw() rawtopic.AutoPartitioningWriteSpeedStrategy {
+	return rawtopic.AutoPartitioningWriteSpeedStrategy{
+		StabilizationWindow: rawoptional.Duration{
+			Value:    s.StabilizationWindow,
+			HasValue: s.StabilizationWindow > 0,
+		},
+		UpUtilizationPercent:   s.UpUtilizationPercent,
+		DownUtilizationPercent: s.DownUtilizationPercent,
+	}
+}
+
+// FromRaw convert internal format to public. Used internally only.
+func (s *AutoPartitioningWriteSpeedStrategy) FromRaw(raw *rawtopic.AutoPartitioningWriteSpeedStrategy) {
+	s.StabilizationWindow = raw.StabilizationWindow.ToDurationWithDefault()
+	s.UpUtilizationPercent = raw.UpUtilizationPercent
+	s.DownUtilizationPercent = raw.DownUtilizationPercent
 }
 
 // TopicDescription contains info about topic.
@@ -124,6 +204,10 @@ type TopicDescription struct {
 	Attributes                        map[string]string
 	Consumers                         []Consumer
 	MeteringMode                      MeteringMode
+
+	// MetricsLevel reports the metrics level configured for the topic.
+	// A nil value means the topic uses the database default.
+	MetricsLevel *uint32
 }
 
 // FromRaw convert from public format to internal. Used internally only.
@@ -151,9 +235,7 @@ func (d *TopicDescription) FromRaw(raw *rawtopic.DescribeTopicResult) {
 	d.RetentionStorageMB = raw.RetentionStorageMB
 
 	d.Attributes = make(map[string]string)
-	for k, v := range raw.Attributes {
-		d.Attributes[k] = v
-	}
+	maps.Copy(d.Attributes, raw.Attributes)
 
 	d.Consumers = make([]Consumer, len(raw.Consumers))
 	for i := 0; i < len(raw.Consumers); i++ {
@@ -161,6 +243,20 @@ func (d *TopicDescription) FromRaw(raw *rawtopic.DescribeTopicResult) {
 	}
 
 	d.MeteringMode.FromRaw(raw.MeteringMode)
+
+	if raw.MetricsLevel.HasValue {
+		level := raw.MetricsLevel.Value
+		d.MetricsLevel = &level
+	} else {
+		d.MetricsLevel = nil
+	}
+}
+
+// PartitionLocation describes which node currently hosts a partition.
+// It is populated only when [topicoptions.IncludeLocation] is passed to Describe.
+type PartitionLocation struct {
+	NodeID     uint32
+	Generation int64
 }
 
 // PartitionInfo contains info about partition.
@@ -170,6 +266,9 @@ type PartitionInfo struct {
 	ChildPartitionIDs  []int64
 	ParentPartitionIDs []int64
 	PartitionStats     PartitionStats
+	Location           PartitionLocation
+	FromBound          []byte
+	ToBound            []byte
 }
 
 // FromRaw convert from internal format to public. Used internally only.
@@ -180,6 +279,10 @@ func (p *PartitionInfo) FromRaw(raw *rawtopic.PartitionInfo) {
 	p.ChildPartitionIDs = clone.Int64Slice(raw.ChildPartitionIDs)
 	p.ParentPartitionIDs = clone.Int64Slice(raw.ParentPartitionIDs)
 	p.PartitionStats.FromRaw(&raw.PartitionStats)
+	p.Location.NodeID = uint32(raw.PartitionLocation.NodeID)
+	p.Location.Generation = raw.PartitionLocation.Generation
+	p.FromBound = raw.FromBound
+	p.ToBound = raw.ToBound
 }
 
 type MultipleWindowsStat struct {

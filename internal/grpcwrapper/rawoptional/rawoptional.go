@@ -55,6 +55,14 @@ func (v *Duration) ToDuration() *time.Duration {
 	return &v.Value
 }
 
+func (v *Duration) ToDurationWithDefault() time.Duration {
+	if !v.HasValue {
+		return 0
+	}
+
+	return v.Value
+}
+
 type Int64 struct {
 	Value    int64
 	HasValue bool
@@ -68,6 +76,48 @@ func (v *Int64) ToProto() *int64 {
 	val := v.Value
 
 	return &val
+}
+
+type Int32 struct {
+	Value    int32
+	HasValue bool
+}
+
+func (v *Int32) ToProto() *int32 {
+	if !v.HasValue {
+		return nil
+	}
+
+	val := v.Value
+
+	return &val
+}
+
+type Uint32 struct {
+	Value    uint32
+	HasValue bool
+}
+
+func (v *Uint32) ToProto() *uint32 {
+	if !v.HasValue {
+		return nil
+	}
+
+	val := v.Value
+
+	return &val
+}
+
+func (v *Uint32) MustFromProto(proto *uint32) {
+	if proto == nil {
+		v.Value = 0
+		v.HasValue = false
+
+		return
+	}
+
+	v.HasValue = true
+	v.Value = *proto
 }
 
 type Time struct {

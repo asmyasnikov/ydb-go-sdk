@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestNumericArgsBindRewriteQuery(t *testing.T) {
@@ -222,6 +222,26 @@ SELECT $p0, a, b, c WHERE id = $p0 AND date < $p1 AND value IN ($p2)`,
 SELECT 1`,
 			yql: `
 SELECT 1`,
+		},
+		{
+			sql: "SELECT '�' AS a, $1 AS b",
+			args: []any{
+				100,
+			},
+			yql: "-- origin query with numeric args replacement\nSELECT '�' AS a, $p0 AS b",
+			params: []any{
+				table.ValueParam("$p0", types.Int32Value(100)),
+			},
+		},
+		{
+			sql: "SELECT '\xff' AS a, \xff, $1 AS b",
+			args: []any{
+				100,
+			},
+			yql: "-- origin query with numeric args replacement\nSELECT '\xff' AS a, \xff, $p0 AS b",
+			params: []any{
+				table.ValueParam("$p0", types.Int32Value(100)),
+			},
 		},
 		{
 			sql: "SELECT $1, $2",

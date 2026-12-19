@@ -4,21 +4,20 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
 
 type (
 	NamedScanner struct {
-		data *data
+		data *Data
 	}
 	namedDestination struct {
 		name string
-		ref  interface{}
+		ref  any
 	}
 	NamedDestination interface {
 		Name() string
-		Ref() interface{}
+		Ref() any
 	}
 )
 
@@ -26,17 +25,17 @@ func (dst namedDestination) Name() string {
 	return dst.name
 }
 
-func (dst namedDestination) Ref() interface{} {
+func (dst namedDestination) Ref() any {
 	return dst.ref
 }
 
-func NamedRef(columnName string, destinationValueReference interface{}) (dst namedDestination) {
+func NamedRef(columnName string, destinationValueReference any) (dst namedDestination) {
 	if columnName == "" {
 		panic("columnName must be not empty")
 	}
 	dst.name = columnName
 	v := reflect.TypeOf(destinationValueReference)
-	if v.Kind() != reflect.Ptr {
+	if v.Kind() != reflect.Pointer {
 		panic(fmt.Errorf("%T is not reference type", destinationValueReference))
 	}
 	dst.ref = destinationValueReference
@@ -44,7 +43,7 @@ func NamedRef(columnName string, destinationValueReference interface{}) (dst nam
 	return dst
 }
 
-func Named(data *data) NamedScanner {
+func Named(data *Data) NamedScanner {
 	return NamedScanner{
 		data: data,
 	}
@@ -52,11 +51,11 @@ func Named(data *data) NamedScanner {
 
 func (s NamedScanner) ScanNamed(dst ...NamedDestination) (err error) {
 	for i := range dst {
-		v, err := s.data.seekByName(dst[i].Name())
+		index, err := s.data.columnIndex(dst[i].Name())
 		if err != nil {
 			return xerrors.WithStackTrace(err)
 		}
-		if err = value.CastTo(v, dst[i].Ref()); err != nil {
+		if err = s.data.scanByIndex(index, dst[i].Ref()); err != nil {
 			return xerrors.WithStackTrace(fmt.Errorf("scan error on column name '%s': %w", dst[i].Name(), err))
 		}
 	}

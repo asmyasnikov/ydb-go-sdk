@@ -6,13 +6,18 @@ import (
 	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
@@ -24,6 +29,7 @@ type executeSettings interface {
 	ExecMode() options.ExecMode
 	StatsMode() options.StatsMode
 	StatsCallback() func(stats stats.QueryStats)
+	CommitTimestampCallback() func(*querytimestamp.VirtualTimestamp)
 	TxControl() options.TxControl
 	Syntax() options.Syntax
 	Params() params.Parameters
@@ -32,6 +38,10 @@ type executeSettings interface {
 	ResourcePool() string
 	ResponsePartLimitSizeBytes() int64
 	Label() string
+	UserProvidedTxControl() bool
+	IssuesOpts() func([]*Ydb_Issue.IssueMessage)
+	ResponsePartPrefetch() int
+	ArrowDecoder() arrow.Decoder
 }
 
 type executeScriptConfig interface {
@@ -52,28 +62,22 @@ func executeQueryScriptRequest(q string, cfg executeScriptConfig) (
 	}
 
 	request := &Ydb_Query.ExecuteScriptRequest{
-		OperationParams: &Ydb_Operations.OperationParams{
-			OperationMode:    0,
-			OperationTimeout: nil,
-			CancelAfter:      nil,
-			Labels:           nil,
-			ReportCostInfo:   0,
-		},
-		ExecMode:      Ydb_Query.ExecMode(cfg.ExecMode()),
-		ScriptContent: queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
-		Parameters:    params,
-		StatsMode:     Ydb_Query.StatsMode(cfg.StatsMode()),
-		ResultsTtl:    durationpb.New(cfg.ResultsTTL()),
-		PoolId:        cfg.ResourcePool(),
+		OperationParams: cfg.OperationParams(),
+		ExecMode:        Ydb_Query.ExecMode(cfg.ExecMode()),
+		ScriptContent:   queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
+		Parameters:      params,
+		StatsMode:       Ydb_Query.StatsMode(cfg.StatsMode()),
+		ResultsTtl:      durationpb.New(cfg.ResultsTTL()),
+		PoolId:          cfg.ResourcePool(),
 	}
 
 	return request, cfg.CallOptions(), nil
 }
 
-func executeQueryRequest(sessionID, q string, cfg executeSettings) (
-	*Ydb_Query.ExecuteQueryRequest,
-	[]grpc.CallOption,
-	error,
+func executeQueryRequest(
+	sessionID, q string, cfg executeSettings, concurrentResultSets options.ResultSetsType,
+) (
+	*Ydb_Query.ExecuteQueryRequest, []grpc.CallOption, error,
 ) {
 	params, err := cfg.Params().ToYDB()
 	if err != nil {
@@ -92,9 +96,13 @@ func executeQueryRequest(sessionID, q string, cfg executeSettings) (
 		},
 		Parameters:             params,
 		StatsMode:              Ydb_Query.StatsMode(cfg.StatsMode()),
-		ConcurrentResultSets:   false,
+		ConcurrentResultSets:   concurrentResultSets == options.ResultSetsTypeConcurrent,
 		PoolId:                 cfg.ResourcePool(),
 		ResponsePartLimitBytes: cfg.ResponsePartLimitSizeBytes(),
+	}
+
+	if cfg.ArrowDecoder() != nil {
+		request.ResultSetFormat = Ydb.ResultSet_FORMAT_ARROW
 	}
 
 	return request, cfg.CallOptions(), nil
@@ -109,16 +117,26 @@ func queryQueryContent(syntax Ydb_Query.Syntax, q string) *Ydb_Query.QueryConten
 
 func execute(
 	ctx context.Context, sessionID string, c Ydb_Query_V1.QueryServiceClient,
-	q string, settings executeSettings, opts ...resultOption,
+	q string, settings executeSettings, concurrentResultSets options.ResultSetsType, opts ...resultOption,
 ) (
 	_ *streamResult, finalErr error,
 ) {
-	request, callOptions, err := executeQueryRequest(sessionID, q, settings)
+	request, callOptions, err := executeQueryRequest(sessionID, q, settings, concurrentResultSets)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
 	executeCtx, executeCancel := xcontext.WithCancel(xcontext.ValueOnly(ctx))
+	// An implicit query creates its session on the chosen node, so a retry can use another node's capacity.
+	if sessionID == "" {
+		executeCtx = balancer.BanOnOperationError(executeCtx, Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE)
+	}
+
+	// AfterFunc propagates parent cancellation to executeCtx during ExecuteQuery,
+	// ensuring the gRPC call honors ctx's lifetime (e.g. user cancel, deadline).
+	stop := context.AfterFunc(ctx, executeCancel)
+	defer stop()
+
 	defer func() {
 		if finalErr != nil {
 			executeCancel()
@@ -130,9 +148,20 @@ func execute(
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	r, err := newResult(ctx, stream, append(opts,
-		withStatsCallback(settings.StatsCallback()),
-		withOnClose(executeCancel),
+	stream = wrapExecuteQueryStreamWithAsyncPrefetch(executeCtx, stream, settings.ResponsePartPrefetch())
+
+	// newResult must use executeCtx, not the parent ctx: parent ctx may already
+	// be done (e.g. session death) while the gRPC stream is still readable.
+	//
+	// withStreamCancel exposes executeCancel to nextPart so a Recv blocked
+	// waiting for the server can be unblocked from the caller's ctx via a
+	// per-call context.AfterFunc; withStreamResultOnClose ensures the same
+	// CancelFunc fires once when the user closes the streamResult.
+	r, err := newResult(executeCtx, stream, append(opts,
+		withStreamResultStatsCallback(settings.StatsCallback()),
+		withArrowDecoder(settings.ArrowDecoder()),
+		withStreamResultOnClose(executeCancel),
+		withStreamCancel(executeCancel),
 	)...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
@@ -161,6 +190,8 @@ func readAll(ctx context.Context, r *streamResult) error {
 func readResultSet(ctx context.Context, r *streamResult) (_ *resultSetWithClose, finalErr error) {
 	rs, err := r.nextResultSet(ctx)
 	if err != nil {
+		_ = r.Close(ctx)
+
 		return nil, xerrors.WithStackTrace(err)
 	}
 	rs.mustBeLastResultSet = true
@@ -174,6 +205,7 @@ func readResultSet(ctx context.Context, r *streamResult) (_ *resultSetWithClose,
 func readMaterializedResultSet(ctx context.Context, r *streamResult) (
 	_ *materializedResultSet, rowsCount int, finalErr error,
 ) {
+	r.retainArrowBatches = true
 	defer func() {
 		_ = r.Close(ctx)
 	}()
@@ -199,45 +231,14 @@ func readMaterializedResultSet(ctx context.Context, r *streamResult) (
 
 	_, err = r.nextResultSet(ctx)
 	if err == nil {
-		return nil, 0, xerrors.WithStackTrace(errMoreThanOneResultSet)
+		return nil, 0, xerrors.WithStackTrace(ErrMoreThanOneResultSet)
 	}
 	if !xerrors.Is(err, io.EOF) {
 		return nil, 0, xerrors.WithStackTrace(err)
 	}
 
-	return MaterializedResultSet(rs.Index(), rs.Columns(), rs.ColumnTypes(), rows), len(rows), nil
-}
+	materialized := MaterializedResultSet(rs.Index(), rs.Columns(), rs.ColumnTypes(), rows)
+	materialized.closeArrow = r.takeArrowBatches()
 
-func readRow(ctx context.Context, r *streamResult) (_ *Row, finalErr error) {
-	defer func() {
-		_ = r.Close(ctx)
-	}()
-
-	rs, err := r.nextResultSet(ctx)
-	if err != nil {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	row, err := rs.nextRow(ctx)
-	if err != nil {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	_, err = rs.nextRow(ctx)
-	if err == nil {
-		return nil, xerrors.WithStackTrace(errMoreThanOneRow)
-	}
-	if !xerrors.Is(err, io.EOF) {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	_, err = r.NextResultSet(ctx)
-	if err == nil {
-		return nil, xerrors.WithStackTrace(errMoreThanOneResultSet)
-	}
-	if !xerrors.Is(err, io.EOF) {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	return row, nil
+	return materialized, len(rows), nil
 }

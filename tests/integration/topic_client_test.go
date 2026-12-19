@@ -6,6 +6,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -18,7 +19,10 @@ import (
 
 	ydb "github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritetest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/version"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topictypes"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicwriter"
@@ -81,6 +85,15 @@ func TestTopicDescribe(t *testing.T) {
 	err := db.Topic().Create(ctx, topicName,
 		topicoptions.CreateWithSupportedCodecs(supportedCodecs...),
 		topicoptions.CreateWithMinActivePartitions(minActivePartitions),
+		topicoptions.CreateWithMaxActivePartitions(2),
+		topicoptions.CreateWithAutoPartitioningSettings(topictypes.AutoPartitioningSettings{
+			AutoPartitioningStrategy: topictypes.AutoPartitioningStrategyScaleUp,
+			AutoPartitioningWriteSpeedStrategy: topictypes.AutoPartitioningWriteSpeedStrategy{
+				StabilizationWindow:    15 * time.Second,
+				UpUtilizationPercent:   80,
+				DownUtilizationPercent: 20,
+			},
+		}),
 		// topicoptions.CreateWithPartitionCountLimit(partitionCountLimit), LOGBROKER-7800
 		topicoptions.CreateWithRetentionPeriod(retentionPeriod),
 		// topicoptions.CreateWithRetentionStorageMB(...) - incompatible with retention period
@@ -98,6 +111,15 @@ func TestTopicDescribe(t *testing.T) {
 		Path: topicName,
 		PartitionSettings: topictypes.PartitionSettings{
 			MinActivePartitions: minActivePartitions,
+			MaxActivePartitions: 2,
+			AutoPartitioningSettings: topictypes.AutoPartitioningSettings{
+				AutoPartitioningStrategy: topictypes.AutoPartitioningStrategyScaleUp,
+				AutoPartitioningWriteSpeedStrategy: topictypes.AutoPartitioningWriteSpeedStrategy{
+					StabilizationWindow:    15 * time.Second,
+					UpUtilizationPercent:   80,
+					DownUtilizationPercent: 20,
+				},
+			},
 			// PartitionCountLimit: partitionCountLimit, LOGBROKER-7800
 		},
 		Partitions: []topictypes.PartitionInfo{
@@ -137,6 +159,10 @@ func TestTopicDescribe(t *testing.T) {
 		requireAndCleanSubset(&topicDesc.Consumers[i].Attributes, &expected.Consumers[i].Attributes)
 	}
 
+	for i := range topicDesc.Partitions {
+		topicDesc.Partitions[i].FromBound = nil
+		topicDesc.Partitions[i].ToBound = nil
+	}
 	require.Equal(t, expected, topicDesc)
 }
 
@@ -146,14 +172,25 @@ func TestTopicDescribePartitionStats(t *testing.T) {
 	topicName := "test-topic-" + t.Name()
 
 	var (
-		supportedCodecs     = []topictypes.Codec{topictypes.CodecRaw}
-		minActivePartitions = int64(1)
+		supportedCodecs      = []topictypes.Codec{topictypes.CodecRaw}
+		minActivePartitions  = int64(1)
+		maxActivePartitions  = int64(1)
+		partitioningSettings = topictypes.AutoPartitioningSettings{
+			AutoPartitioningStrategy: topictypes.AutoPartitioningStrategyScaleUp,
+			AutoPartitioningWriteSpeedStrategy: topictypes.AutoPartitioningWriteSpeedStrategy{
+				StabilizationWindow:    15 * time.Second,
+				UpUtilizationPercent:   80,
+				DownUtilizationPercent: 20,
+			},
+		}
 	)
 
 	_ = db.Topic().Drop(ctx, topicName)
 	err := db.Topic().Create(ctx, topicName,
 		topicoptions.CreateWithSupportedCodecs(supportedCodecs...),
 		topicoptions.CreateWithMinActivePartitions(minActivePartitions),
+		topicoptions.CreateWithMaxActivePartitions(maxActivePartitions),
+		topicoptions.CreateWithAutoPartitioningSettings(partitioningSettings),
 	)
 	require.NoError(t, err)
 
@@ -171,7 +208,9 @@ func TestTopicDescribePartitionStats(t *testing.T) {
 	expected := topictypes.TopicDescription{
 		Path: topicName,
 		PartitionSettings: topictypes.PartitionSettings{
-			MinActivePartitions: minActivePartitions,
+			MinActivePartitions:      minActivePartitions,
+			MaxActivePartitions:      maxActivePartitions,
+			AutoPartitioningSettings: partitioningSettings,
 		},
 		Partitions: []topictypes.PartitionInfo{
 			{
@@ -212,6 +251,7 @@ func TestTopicDescribePartitionStats(t *testing.T) {
 	}
 
 	topicDesc.Partitions[0].PartitionStats.LastWriteTime = nil
+	topicDesc.Partitions[0].PartitionStats.MaxWriteTimeLag = nil
 	bw := &topicDesc.Partitions[0].PartitionStats.BytesWritten
 	sign := func(x int64) int64 {
 		if x > 0 {
@@ -227,6 +267,268 @@ func TestTopicDescribePartitionStats(t *testing.T) {
 
 	requireAndCleanSubset(&topicDesc.Attributes, &expected.Attributes)
 	require.Equal(t, expected, topicDesc)
+}
+
+func TestDescribePartitionSettings(t *testing.T) {
+	scope := newScope(t)
+	ctx := scope.Ctx
+
+	const (
+		defaultRetentionPeriod = 24 * time.Hour
+		writeSpeed             = int64(1024)
+		burstBytes             = int64(2048)
+	)
+
+	var (
+		supportedCodecs          = []topictypes.Codec{topictypes.CodecRaw}
+		minActivePartitions      = int64(2)
+		maxActivePartitions      = int64(5)
+		topicName                = "test-topic-" + t.Name()
+		topicPath                = scope.Driver().Name() + "/" + topicName
+		autoPartitioningSettings = topictypes.AutoPartitioningSettings{
+			AutoPartitioningStrategy: topictypes.AutoPartitioningStrategyScaleUp,
+			AutoPartitioningWriteSpeedStrategy: topictypes.AutoPartitioningWriteSpeedStrategy{
+				StabilizationWindow:    10 * time.Second,
+				UpUtilizationPercent:   80,
+				DownUtilizationPercent: 20,
+			},
+		}
+	)
+
+	_ = scope.Driver().Topic().Drop(ctx, topicPath)
+	err := scope.Driver().Topic().Create(ctx, topicPath,
+		topicoptions.CreateWithSupportedCodecs(supportedCodecs...),
+		topicoptions.CreateWithMinActivePartitions(minActivePartitions),
+		topicoptions.CreateWithMaxActivePartitions(maxActivePartitions),
+		topicoptions.CreateWithAutoPartitioningSettings(autoPartitioningSettings),
+		topicoptions.CreateWithPartitionWriteSpeedBytesPerSecond(writeSpeed),
+		topicoptions.CreateWithPartitionWriteBurstBytes(burstBytes),
+	)
+	require.NoError(t, err)
+
+	topicDesc, err := scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+
+	expected := topictypes.TopicDescription{
+		Path: topicName,
+		PartitionSettings: topictypes.PartitionSettings{
+			MinActivePartitions:      minActivePartitions,
+			MaxActivePartitions:      maxActivePartitions,
+			AutoPartitioningSettings: autoPartitioningSettings,
+		},
+		Partitions: []topictypes.PartitionInfo{
+			{
+				PartitionID: 0,
+				Active:      true,
+			},
+			{
+				PartitionID: 1,
+				Active:      true,
+			},
+		},
+		RetentionPeriod:                   defaultRetentionPeriod,
+		RetentionStorageMB:                0,
+		SupportedCodecs:                   supportedCodecs,
+		PartitionWriteBurstBytes:          burstBytes,
+		PartitionWriteSpeedBytesPerSecond: writeSpeed,
+		Attributes:                        nil,
+		Consumers:                         []topictypes.Consumer{},
+		MeteringMode:                      topictypes.MeteringModeUnspecified,
+	}
+
+	requireAndCleanSubset := func(checked *map[string]string, subset *map[string]string) {
+		t.Helper()
+		for k, subValue := range *subset {
+			checkedValue, ok := (*checked)[k]
+			require.True(t, ok, k)
+			require.Equal(t, subValue, checkedValue)
+		}
+		*checked = nil
+		*subset = nil
+	}
+
+	requireAndCleanSubset(&topicDesc.Attributes, &expected.Attributes)
+	for i := range topicDesc.Partitions {
+		topicDesc.Partitions[i].FromBound = nil
+		topicDesc.Partitions[i].ToBound = nil
+	}
+	require.Equal(t, expected, topicDesc)
+}
+
+// directWriteStreamChecker records how StreamWrite streams are opened on the client.
+// It is used when the pinned partition is known up front (WithWriterPartitionID).
+// On a single-node cluster matching nodeID to DescribeTopic is tautological; the
+// check still verifies that the SDK disables fallback and passes the resolved node ID.
+// Multi-writer and probe-and-rebind flows are covered by unit tests and grpc mocks.
+type directWriteStreamChecker struct {
+	*topicwritetest.StreamWriteRecorder
+}
+
+func newDirectWriteStreamChecker() *directWriteStreamChecker {
+	return &directWriteStreamChecker{
+		StreamWriteRecorder: topicwritetest.NewStreamWriteRecorder(),
+	}
+}
+
+// Driver opens a dedicated cached driver instance that includes the StreamWrite interceptor.
+// Do not pass the option to [scopeT.Driver]: fixenv caches drivers by name only, so opts
+// on the default driver are ignored after the first connect.
+// Each subtest must pass a unique driverName: the interceptor is bound to this checker
+// instance and a reused driver name would record sessions into another checker.
+func (c *directWriteStreamChecker) Driver(scope *scopeT, driverName string) *ydb.Driver {
+	return scope.driverNamed(driverName, ydb.With(config.WithGrpcOptions(
+		grpc.WithChainStreamInterceptor(c.Interceptor()),
+	)))
+}
+
+func topicPartitionLocation(
+	ctx context.Context,
+	topicClient topic.Client,
+	topicPath string,
+	partitionID int64,
+) (nodeID uint32, generation int64, err error) {
+	desc, err := topicClient.Describe(ctx, topicPath, topicoptions.IncludeLocation())
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range desc.Partitions {
+		p := &desc.Partitions[i]
+		if p.PartitionID == partitionID {
+			if p.Location.NodeID == 0 {
+				return 0, 0, fmt.Errorf(
+					"partition %d has empty location (IncludeLocation missing on server?)",
+					partitionID,
+				)
+			}
+
+			return p.Location.NodeID, p.Location.Generation, nil
+		}
+	}
+
+	return 0, 0, fmt.Errorf("partition %d not found in topic %q", partitionID, topicPath)
+}
+
+func TestTopicDirectWrite(t *testing.T) {
+	scope := newScope(t)
+	ctx := scope.Ctx
+	const partitionID = int64(0)
+
+	topicPath := scope.TopicPath(
+		topicoptions.CreateWithMinActivePartitions(2),
+		topicoptions.CreateWithMaxActivePartitions(2),
+	)
+
+	t.Run("WriteAndRead", func(t *testing.T) {
+		hostNode, generation, err := topicPartitionLocation(ctx, scope.Driver().Topic(), topicPath, partitionID)
+		require.NoError(t, err)
+
+		routing := newDirectWriteStreamChecker()
+		writer, err := routing.Driver(scope, "direct-write-pinned").Topic().StartWriter(
+			topicPath,
+			topicoptions.WithWriterPartitionID(partitionID),
+			topicoptions.WithWriterDirectWrite(true),
+			topicoptions.WithWriterWaitServerAck(true),
+		)
+		require.NoError(t, err)
+
+		payload := []byte("direct-write-payload")
+		require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: bytes.NewReader(payload)}))
+		routing.RequireRoutedToNode(t, hostNode)
+		routing.RequireInitGeneration(t, partitionID, generation)
+		require.NoError(t, writer.Close(ctx))
+
+		reader, err := scope.Driver().Topic().StartReader(
+			scope.TopicConsumerName(),
+			topicoptions.ReadSelectors{
+				{Path: topicPath, Partitions: []int64{partitionID}},
+			},
+		)
+		require.NoError(t, err)
+		defer func() { _ = reader.Close(ctx) }()
+
+		msg, err := reader.ReadMessage(ctx)
+		require.NoError(t, err)
+		require.Equal(t, partitionID, msg.PartitionID())
+
+		got, err := io.ReadAll(msg)
+		require.NoError(t, err)
+		require.Equal(t, payload, got)
+	})
+
+	t.Run("WithoutDirectWrite", func(t *testing.T) {
+		routing := newDirectWriteStreamChecker()
+		writer, err := routing.Driver(scope, "proxy-write-pinned").Topic().StartWriter(
+			topicPath,
+			topicoptions.WithWriterPartitionID(partitionID),
+			topicoptions.WithWriterWaitServerAck(true),
+		)
+		require.NoError(t, err)
+		defer func() { _ = writer.Close(ctx) }()
+
+		require.NoError(t, writer.Write(ctx, topicwriter.Message{
+			Data: bytes.NewReader([]byte("proxy-write")),
+		}))
+		routing.RequireInitPartitionWithoutGeneration(t, partitionID)
+	})
+
+	t.Run("WithAutoProducer", func(t *testing.T) {
+		writer, err := scope.Driver().Topic().StartWriter(
+			topicPath,
+			topicoptions.WithWriterDirectWrite(true),
+			topicoptions.WithWriterWaitServerAck(true),
+		)
+		require.NoError(t, err)
+		defer func() { _ = writer.Close(ctx) }()
+
+		require.NoError(t, writer.WaitInit(ctx))
+		require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: bytes.NewReader([]byte("direct-write-auto-producer"))}))
+	})
+}
+
+func TestTopicMultiWriterDirectWrite(t *testing.T) {
+	scope := newScope(t)
+	ctx := scope.Ctx
+	topicPath := scope.TopicPath(
+		topicoptions.CreateWithMinActivePartitions(2),
+		topicoptions.CreateWithMaxActivePartitions(2),
+	)
+
+	writer, err := scope.Driver().Topic().StartWriter(
+		topicPath,
+		topicoptions.WithWriterWaitServerAck(true),
+		topicoptions.WithWriteToManyPartitions(
+			topicoptions.WithWriterPartitionByPartitionID(),
+			topicoptions.WithMultiWriterDirectWrite(true),
+		),
+	)
+	require.NoError(t, err)
+
+	const messageText = "multi-writer-direct"
+	require.NoError(t, writer.Write(ctx,
+		topicwriter.Message{PartitionID: 0, Data: strings.NewReader(messageText + "-0")},
+		topicwriter.Message{PartitionID: 1, Data: strings.NewReader(messageText + "-1")},
+	))
+	require.NoError(t, writer.Close(ctx))
+
+	reader, err := scope.Driver().Topic().StartReader(
+		scope.TopicConsumerName(),
+		topicoptions.ReadSelectors{
+			{Path: topicPath, Partitions: []int64{0, 1}},
+		},
+	)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close(ctx) }()
+
+	gotByPartition := map[int64]string{}
+	for range 2 {
+		msg, err := reader.ReadMessage(ctx)
+		require.NoError(t, err)
+		body, err := io.ReadAll(msg)
+		require.NoError(t, err)
+		gotByPartition[msg.PartitionID()] = string(body)
+	}
+	require.Equal(t, messageText+"-0", gotByPartition[0])
+	require.Equal(t, messageText+"-1", gotByPartition[1])
 }
 
 func TestDescribeTopicConsumer(t *testing.T) {
@@ -448,12 +750,195 @@ func TestReaderWithoutConsumer(t *testing.T) {
 	})
 }
 
-func connect(t testing.TB, opts ...ydb.Option) *ydb.Driver {
-	return connectWithLogOption(t, false, opts...)
+func TestAlterTopic(t *testing.T) {
+	scope := newScope(t)
+	ctx := scope.Ctx
+
+	const (
+		defaultRetentionPeriod = 24 * time.Hour
+		writeSpeed             = int64(1024)
+		burstBytes             = int64(2048)
+	)
+
+	var (
+		supportedCodecs     = []topictypes.Codec{topictypes.CodecRaw}
+		minActivePartitions = int64(2)
+		maxActivePartitions = int64(5)
+		topicName           = "test-topic-" + t.Name()
+		topicPath           = scope.Driver().Name() + "/" + topicName
+	)
+
+	_ = scope.Driver().Topic().Drop(ctx, topicPath)
+	err := scope.Driver().Topic().Create(ctx, topicPath,
+		topicoptions.CreateWithSupportedCodecs(supportedCodecs...),
+		topicoptions.CreateWithMinActivePartitions(minActivePartitions),
+		topicoptions.CreateWithMaxActivePartitions(maxActivePartitions),
+		topicoptions.CreateWithPartitionWriteSpeedBytesPerSecond(writeSpeed),
+		topicoptions.CreateWithPartitionWriteBurstBytes(burstBytes),
+	)
+	require.NoError(t, err)
+
+	// First alter: Change auto partitioning settings
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithAutoPartitioningStrategy(topictypes.AutoPartitioningStrategyScaleUp),
+		topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow(10*time.Second),
+		topicoptions.AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent(80),
+		topicoptions.AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent(20),
+	)
+	require.NoError(t, err)
+
+	// Second alter: Change retention period and supported codecs
+	newRetentionPeriod := 48 * time.Hour
+	newSupportedCodecs := []topictypes.Codec{topictypes.CodecRaw, topictypes.CodecGzip}
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithRetentionPeriod(newRetentionPeriod),
+		topicoptions.AlterWithSupportedCodecs(newSupportedCodecs...),
+	)
+	require.NoError(t, err)
+
+	// Third alter: Change write speed and burst bytes
+	newWriteSpeed := int64(2048)
+	newBurstBytes := int64(4096)
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithPartitionWriteSpeedBytesPerSecond(newWriteSpeed),
+		topicoptions.AlterWithPartitionWriteBurstBytes(newBurstBytes),
+	)
+	require.NoError(t, err)
+
+	// Verify all changes
+	topicDesc, err := scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+
+	expected := topictypes.TopicDescription{
+		Path: topicName,
+		PartitionSettings: topictypes.PartitionSettings{
+			MinActivePartitions: minActivePartitions,
+			MaxActivePartitions: maxActivePartitions,
+			AutoPartitioningSettings: topictypes.AutoPartitioningSettings{
+				AutoPartitioningStrategy: topictypes.AutoPartitioningStrategyScaleUp,
+				AutoPartitioningWriteSpeedStrategy: topictypes.AutoPartitioningWriteSpeedStrategy{
+					StabilizationWindow:    10 * time.Second,
+					UpUtilizationPercent:   80,
+					DownUtilizationPercent: 20,
+				},
+			},
+		},
+		Partitions: []topictypes.PartitionInfo{
+			{
+				PartitionID: 0,
+				Active:      true,
+			},
+			{
+				PartitionID: 1,
+				Active:      true,
+			},
+		},
+		RetentionPeriod:                   newRetentionPeriod,
+		RetentionStorageMB:                0,
+		SupportedCodecs:                   newSupportedCodecs,
+		PartitionWriteBurstBytes:          newBurstBytes,
+		PartitionWriteSpeedBytesPerSecond: newWriteSpeed,
+		Attributes:                        nil,
+		Consumers:                         []topictypes.Consumer{},
+		MeteringMode:                      topictypes.MeteringModeUnspecified,
+	}
+
+	requireAndCleanSubset := func(checked *map[string]string, subset *map[string]string) {
+		t.Helper()
+		for k, subValue := range *subset {
+			checkedValue, ok := (*checked)[k]
+			require.True(t, ok, k)
+			require.Equal(t, subValue, checkedValue)
+		}
+		*checked = nil
+		*subset = nil
+	}
+
+	requireAndCleanSubset(&topicDesc.Attributes, &expected.Attributes)
+	for i := range topicDesc.Partitions {
+		topicDesc.Partitions[i].FromBound = nil
+		topicDesc.Partitions[i].ToBound = nil
+	}
+	require.Equal(t, expected, topicDesc)
+
+	// Test altering max active partitions
+	newMaxActivePartitions := int64(10)
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithMaxActivePartitions(newMaxActivePartitions),
+	)
+	require.NoError(t, err)
+
+	// Verify max active partitions
+	topicDesc, err = scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+	require.Equal(t, newMaxActivePartitions, topicDesc.PartitionSettings.MaxActivePartitions)
+
+	// Test altering min active partitions
+	newMinActivePartitions := int64(3)
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithMinActivePartitions(newMinActivePartitions),
+	)
+	require.NoError(t, err)
+
+	time.Sleep(3 * time.Second)
+
+	// Verify min active partitions
+	xtest.SpinWaitConditionWithTimeout(t, nil, time.Second, func() bool {
+		topicDesc, err = scope.Driver().Topic().Describe(ctx, topicPath)
+		require.NoError(t, err)
+		return newMinActivePartitions == topicDesc.PartitionSettings.MinActivePartitions
+	})
+	topicDesc, err = scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+	require.Equal(t, newMinActivePartitions, topicDesc.PartitionSettings.MinActivePartitions)
 }
 
-func connectWithGrpcLogging(t testing.TB, opts ...ydb.Option) *ydb.Driver {
-	return connectWithLogOption(t, true, opts...)
+func TestTopicMetricsLevel(t *testing.T) {
+	if ydbVersion := os.Getenv("YDB_VERSION"); ydbVersion != "" &&
+		ydbVersion != "nightly" && ydbVersion != "edge" && ydbVersion != "latest" &&
+		version.Lt(ydbVersion, "25.4") {
+		t.Skip("require support for topic metrics_level")
+	}
+
+	scope := newScope(t)
+	ctx := scope.Ctx
+
+	const initialLevel = uint32(3)
+
+	topicPath := scope.TopicPath(
+		topicoptions.CreateWithMinActivePartitions(1),
+		topicoptions.CreateWithMaxActivePartitions(1),
+		topicoptions.CreateWithMetricsLevel(initialLevel),
+	)
+
+	desc, err := scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+	require.NotNil(t, desc.MetricsLevel, "metrics_level must be populated after create")
+	require.Equal(t, initialLevel, *desc.MetricsLevel)
+
+	const updatedLevel = uint32(5)
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithSetMetricsLevel(updatedLevel),
+	)
+	require.NoError(t, err)
+
+	desc, err = scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+	require.NotNil(t, desc.MetricsLevel, "metrics_level must be populated after alter set")
+	require.Equal(t, updatedLevel, *desc.MetricsLevel)
+
+	err = scope.Driver().Topic().Alter(ctx, topicPath,
+		topicoptions.AlterWithResetMetricsLevel(),
+	)
+	require.NoError(t, err)
+
+	desc, err = scope.Driver().Topic().Describe(ctx, topicPath)
+	require.NoError(t, err)
+	require.Nil(t, desc.MetricsLevel, "metrics_level must be reset to the database default")
+}
+
+func connect(t testing.TB, opts ...ydb.Option) *ydb.Driver {
+	return connectWithLogOption(t, false, opts...)
 }
 
 func connectWithLogOption(t testing.TB, logGRPC bool, opts ...ydb.Option) *ydb.Driver {

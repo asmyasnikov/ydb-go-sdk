@@ -14,14 +14,18 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestUUIDSerializationQueryServiceIssue1501(t *testing.T) {
@@ -45,7 +49,6 @@ DECLARE $val AS UUID;
 SELECT CAST($val AS Utf8)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").UUIDWithIssue1501Value(id).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -71,7 +74,6 @@ DECLARE $val AS Text;
 SELECT CAST($val AS UUID)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Text(idString).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -97,7 +99,6 @@ DECLARE $val AS Text;
 SELECT CAST($val AS UUID)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Text(idString).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -125,7 +126,6 @@ DECLARE $val AS Text;
 SELECT CAST($val AS UUID)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Text(idString).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -151,7 +151,6 @@ DECLARE $val AS Text;
 SELECT CAST($val AS UUID)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Text(idString).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -180,7 +179,6 @@ DECLARE $val AS UUID;
 SELECT $val`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").UUIDWithIssue1501Value(id).Build()),
-			query.WithTxControl(tx.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -207,7 +205,6 @@ DECLARE $val AS UUID;
 
 SELECT CAST($val AS Utf8)`,
 			query.WithIdempotent(),
-			query.WithTxControl(query.SerializableReadWriteTxControl()),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Uuid(id).Build()),
 		)
 
@@ -233,7 +230,6 @@ DECLARE $val AS Utf8;
 SELECT CAST($val AS UUID)`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Text(idString).Build()),
-			query.WithTxControl(query.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -261,7 +257,6 @@ DECLARE $val AS UUID;
 SELECT $val`,
 			query.WithIdempotent(),
 			query.WithParameters(ydb.ParamsBuilder().Param("$val").Uuid(id).Build()),
-			query.WithTxControl(query.SerializableReadWriteTxControl()),
 		)
 
 		require.NoError(t, err)
@@ -394,4 +389,30 @@ func TestCloseSessionOnCustomerErrorsIssue1607(t *testing.T) {
 	})
 
 	scope.Require.Equal(sessionID1, sessionID2)
+}
+
+// https://github.com/ydb-platform/ydb-go-sdk/issues/2297
+func TestQueryResourceExhaustedKeepsSessionIssue2297(t *testing.T) {
+	scope := newScope(t)
+
+	grpcStopper := NewGrpcStopper(status.Error(codes.ResourceExhausted, "retry operation"))
+	grpcStopper.Stop(Ydb_Query_V1.QueryService_ExecuteQuery_FullMethodName)
+
+	db := scope.Driver(
+		ydb.WithSessionPoolSizeLimit(1),
+		ydb.With(config.WithGrpcOptions(
+			grpc.WithChainStreamInterceptor(grpcStopper.StreamClientInterceptor),
+		)),
+	)
+
+	var sessionIDs []string
+	err := db.Query().Do(scope.Ctx, func(ctx context.Context, s query.Session) error {
+		defer grpcStopper.Start()
+		sessionIDs = append(sessionIDs, s.ID())
+
+		return s.Exec(ctx, "SELECT 1")
+	}, query.WithIdempotent())
+	require.NoError(t, err)
+	require.Len(t, sessionIDs, 2)
+	require.Equal(t, sessionIDs[0], sessionIDs[1], "RESOURCE_EXHAUSTED must not recreate the session")
 }

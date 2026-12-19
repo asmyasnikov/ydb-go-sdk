@@ -6,8 +6,14 @@ import (
 	"database/sql/driver"
 	"fmt"
 
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/bind"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/secret"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/version"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/xquery"
@@ -45,9 +51,17 @@ func (d *sqlDriver) Open(string) (driver.Conn, error) {
 }
 
 func (d *sqlDriver) OpenConnector(dataSourceName string) (driver.Connector, error) {
-	db, err := Open(context.Background(), dataSourceName)
+	db, err := Open(context.Background(), dataSourceName,
+		With(config.WithBuildInfo(
+			"database/sql",
+			version.Version,
+		)),
+	)
 	if err != nil {
-		return nil, xerrors.WithStackTrace(fmt.Errorf("failed to connect by data source name '%s': %w", dataSourceName, err))
+		return nil, xerrors.WithStackTrace(fmt.Errorf(
+			"failed to connect by data source name '%s': %w",
+			secret.DSN(dataSourceName), err,
+		))
 	}
 
 	c, err := Connector(db, append(db.databaseSQLOptions,
@@ -102,6 +116,38 @@ func WithTxControl(ctx context.Context, txControl *tx.Control) context.Context {
 	return tx.WithTxControl(ctx, txControl)
 }
 
+// WithCommitTxContext modifies context to request commit along with the query execution.
+// When used inside a database/sql transaction, the next ExecContext or QueryContext call
+// will commit the transaction together with the query in a single RPC call.
+//
+// This is an optimization to reduce latency by combining Execute + Commit into one call.
+// After commit via context, the subsequent tx.Commit() or tx.Rollback() will be a no-op.
+//
+// Important: when using QueryContext with WithCommitTxContext, the server commits the
+// transaction during query execution. However, on the client side the transaction is marked
+// as completed only after the result rows are fully consumed (rows.Next() until false,
+// then rows.Close()). If tx.Commit() is called before rows are consumed, an extra
+// CommitTx RPC will be sent to the server (which is harmless but redundant).
+//
+// Example:
+//
+//	tx, _ := db.BeginTx(ctx, nil)
+//	tx.ExecContext(ydb.WithCommitTxContext(ctx), "INSERT INTO ...")
+//	// Transaction is already committed, tx.Commit() will be a no-op
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithCommitTxContext(ctx context.Context) context.Context {
+	return tx.WithCommitTx(ctx)
+}
+
+// WithIssuesHandler sets a callback which is invoked for query
+// execution result to receive YDB issue messages.
+//
+// Supported only for QueryService.
+func WithIssuesHandler(ctx context.Context, callback func([]*Ydb_Issue.IssueMessage)) context.Context {
+	return xquery.WithIssuesHandler(ctx, callback)
+}
+
 type ConnectorOption = xsql.Option
 
 type QueryBindConnectorOption interface {
@@ -127,8 +173,9 @@ func WithDefaultQueryMode(mode QueryMode) ConnectorOption {
 		return xsql.WithQueryService(true)
 	}
 
-	return xsql.WithTableOptions(
-		xtable.WithDefaultQueryMode(modeToMode(mode)),
+	return xsql.Merge(
+		xsql.WithQueryService(false),
+		xsql.WithDefaultQueryMode(modeToMode(mode)),
 	)
 }
 
@@ -215,13 +262,21 @@ func WithDefaultScanQueryOptions(opts ...options.ExecuteScanQueryOption) Connect
 
 func WithDatabaseSQLTrace(
 	t trace.DatabaseSQL, //nolint:gocritic
-	opts ...trace.DatabaseSQLComposeOption,
 ) ConnectorOption {
-	return xsql.WithTrace(&t, opts...)
+	return xsql.WithTrace(&t)
 }
 
 func WithDisableServerBalancer() ConnectorOption {
 	return xsql.WithDisableServerBalancer()
+}
+
+// WithPrefetchQueryResultParts enables prefetching of ExecuteQuery response parts
+// for all queries executed through database/sql over Query Service.
+//
+// The value is passed to query.WithResponsePartPrefetch under the hood.
+// Zero disables prefetch (the default).
+func WithPrefetchQueryResultParts(parts int) ConnectorOption {
+	return xsql.WithQueryOptions(xquery.WithResponsePartPrefetch(parts))
 }
 
 type SQLConnector interface {
@@ -231,10 +286,20 @@ type SQLConnector interface {
 }
 
 func Connector(parent *Driver, opts ...ConnectorOption) (SQLConnector, error) {
+	meta.WithBuildInfo(
+		"database/sql",
+		version.Version,
+	)(parent.config.Meta())
+
 	c, err := xsql.Open(parent, parent.metaBalancer, parent.query.Must().Config(),
 		append(
 			append(
-				parent.databaseSQLOptions,
+				append(
+					[]ConnectorOption{
+						xsql.WithComposePanicCallback(parent.config.PanicCallback()),
+					},
+					parent.databaseSQLOptions...,
+				),
 				opts...,
 			),
 			xsql.WithTraceRetry(parent.config.TraceRetry()),

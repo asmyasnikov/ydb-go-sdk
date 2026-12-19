@@ -2,24 +2,40 @@ package topiclistenerinternal
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"reflect"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawydb"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
+
+// extractSelectorNames extracts topic names from selectors for tracing
+func extractSelectorNames(selectors []*topicreadercommon.PublicReadSelector) []string {
+	result := make([]string, len(selectors))
+	for i, selector := range selectors {
+		result[i] = selector.Path
+	}
+
+	return result
+}
+
+type partitionKey struct {
+	topic string
+	id    int64
+}
 
 type streamListener struct {
 	cfg *StreamListenerConfig
@@ -28,6 +44,7 @@ type streamListener struct {
 	streamClose context.CancelCauseFunc
 	handler     EventHandler
 	sessionID   string
+	listenerID  string
 
 	background       background.Worker
 	sessions         *topicreadercommon.PartitionSessionStorage
@@ -36,10 +53,16 @@ type streamListener struct {
 	hasNewMessagesToSend empty.Chan
 	syncCommitter        *topicreadercommon.Committer
 
-	closing atomic.Bool
-	tracer  *trace.Topic
+	freeBytes chan int
+
+	closing      atomic.Bool
+	tracer       *trace.Topic
+	shutdownDone empty.Chan
+	shutdownErr  error
 
 	m              xsync.Mutex
+	workers        map[partitionKey]*PartitionWorker
+	workerCloseWG  sync.WaitGroup
 	messagesToSend []rawtopicreader.ClientMessage
 }
 
@@ -50,84 +73,137 @@ func newStreamListener(
 	config *StreamListenerConfig,
 	sessionIDCounter *atomic.Int64,
 ) (*streamListener, error) {
+	// Generate unique listener ID
+	listenerIDRand, err := rand.Int(rand.Reader, big.NewInt(math.MaxInt64))
+	if err != nil {
+		listenerIDRand = big.NewInt(-1)
+	}
+	listenerID := "listener-" + listenerIDRand.String()
+
 	res := &streamListener{
 		cfg:              config,
 		handler:          eventListener,
 		background:       *background.NewWorker(xcontext.ValueOnly(connectionCtx), "topic reader stream listener"),
 		sessionIDCounter: sessionIDCounter,
+		listenerID:       listenerID,
 
-		//nolint:godox
-		tracer: &trace.Topic{}, // TODO: add read tracer
+		tracer: config.Tracer,
 	}
 
 	res.initVars(sessionIDCounter)
+
+	logCtx := connectionCtx
+	initDone := gtrace.TopicOnListenerInit(
+		res.tracer, &logCtx, res.listenerID, res.cfg.Consumer, extractSelectorNames(res.cfg.Selectors),
+	)
+
 	if err := res.initStream(connectionCtx, client); err != nil {
-		res.goClose(connectionCtx, err)
+		initDone("", err)
+		_ = res.Close(connectionCtx, err)
 
 		return nil, err
 	}
 
+	initDone(res.sessionID, nil)
+
 	res.syncCommitter = topicreadercommon.NewCommitterStopped(
-		&trace.Topic{},
+		res.tracer,
 		res.background.Context(),
 		topicreadercommon.CommitModeSync,
-		res.stream.Send,
+		func(message rawtopicreader.ClientMessage) error {
+			err := res.stream.Send(message)
+			if err != nil {
+				res.goClose(res.background.Context(), err)
+			}
+
+			return err
+		},
 	)
 
 	res.startBackground()
-	res.sendDataRequest(config.BufferSize)
+	select {
+	case res.freeBytes <- config.BufferSize:
+	case <-res.background.Context().Done():
+	}
 
 	return res, nil
 }
 
 func (l *streamListener) Close(ctx context.Context, reason error) error {
-	if !l.closing.CompareAndSwap(false, true) {
-		return errTopicListenerClosed
+	done := l.goClose(ctx, reason)
+	select {
+	case <-done:
+		return l.shutdownErr
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return l.shutdownErr
+		default:
+			return ctx.Err()
+		}
 	}
+}
+
+// finishClose performs the blocking shutdown work outside the goroutine that
+// initiated it. Its context retains caller values but not cancellation: Close uses
+// the caller context to bound its own wait, while cleanup continues until callbacks
+// and internal workers stop. After all resources are closed, finishClose records the
+// final error and closes done so concurrent Close and WaitStop calls can proceed.
+func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, done empty.Chan, workersToClose int) {
+	logCtx := cleanupCtx
+	closeDone := gtrace.TopicOnListenerClose(l.tracer, &logCtx, l.listenerID, l.sessionID, reason)
 
 	var resErrors []error
 
-	// should be first because background wait stop of steams
-	if l.stream != nil {
+	if l.streamClose != nil {
 		l.streamClose(reason)
 	}
-
-	if err := l.background.Close(ctx, reason); err != nil {
+	if err := l.background.Close(cleanupCtx, reason); err != nil &&
+		!errors.Is(err, background.ErrAlreadyClosed) {
 		resErrors = append(resErrors, err)
 	}
 
-	if err := l.syncCommitter.Close(ctx, reason); err != nil {
-		resErrors = append(resErrors, err)
-	}
+	// Canceling the listener also stops each partition worker. Its callback
+	// closes the worker asynchronously, because it may run in the worker itself.
+	l.workerCloseWG.Wait()
 
-	for _, session := range l.sessions.GetAll() {
-		session.Close()
-		err := l.onStopPartitionRequest(session.Context(), &rawtopicreader.StopPartitionSessionRequest{
-			ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{
-				Status: rawydb.StatusSuccess,
-			},
-			PartitionSessionID: session.StreamPartitionSessionID,
-			Graceful:           false,
-			CommittedOffset:    session.CommittedOffset(),
-		})
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				resErrors = append(resErrors, err)
-			}
+	if l.syncCommitter != nil {
+		if err := l.syncCommitter.Close(cleanupCtx, reason); err != nil &&
+			!errors.Is(err, background.ErrAlreadyClosed) {
+			resErrors = append(resErrors, err)
 		}
 	}
 
-	return errors.Join(resErrors...)
+	if l.sessions != nil {
+		for _, session := range l.sessions.GetAll() {
+			session.Close()
+		}
+	}
+
+	var shutdownErr error
+	l.m.WithLock(func() {
+		l.shutdownErr = errors.Join(l.shutdownErr, errors.Join(resErrors...))
+		shutdownErr = l.shutdownErr
+	})
+	closeDone(workersToClose, shutdownErr)
+	close(done)
 }
 
-func (l *streamListener) goClose(ctx context.Context, reason error) {
-	ctx, cancel := context.WithTimeout(xcontext.ValueOnly(ctx), time.Second)
-	l.streamClose(reason)
-	go func() {
-		_ = l.background.Close(ctx, reason)
-	}()
+// goClose starts shutdown exactly once and returns the channel shared by all
+// callers waiting for its completion. It must remain non-blocking because listener
+// and partition-worker goroutines call it, while finishClose waits for those same
+// goroutines to stop. The first caller supplies the shutdown reason; later callers
+// only observe the already-started shutdown.
+func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
+	return xsync.WithLock(&l.m, func() empty.Chan {
+		if l.closing.CompareAndSwap(false, true) {
+			l.shutdownDone = make(empty.Chan)
+			cleanupCtx := xcontext.ValueOnly(ctx)
+			go l.finishClose(cleanupCtx, reason, l.shutdownDone, len(l.workers))
+		}
 
-	cancel()
+		return l.shutdownDone
+	})
 }
 
 func (l *streamListener) startBackground() {
@@ -138,14 +214,16 @@ func (l *streamListener) startBackground() {
 
 func (l *streamListener) initVars(sessionIDCounter *atomic.Int64) {
 	l.hasNewMessagesToSend = make(empty.Chan, 1)
+	// A full channel applies backpressure until sendMessagesLoop drains it.
+	l.freeBytes = make(chan int, 1)
 	l.sessions = &topicreadercommon.PartitionSessionStorage{}
 	l.sessionIDCounter = sessionIDCounter
+	l.workers = make(map[partitionKey]*PartitionWorker)
 	if l.cfg == nil {
 		l.cfg = &StreamListenerConfig{}
 	}
 }
 
-//nolint:funlen
 func (l *streamListener) initStream(ctx context.Context, client TopicClient) error {
 	streamCtx, streamClose := context.WithCancelCause(xcontext.ValueOnly(ctx))
 	l.streamClose = streamClose
@@ -158,7 +236,6 @@ func (l *streamListener) initStream(ctx context.Context, client TopicClient) err
 			err := xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 				"ydb: topic listener stream init timeout: %w", ctx.Err(),
 			)))
-			l.goClose(ctx, err)
 			l.streamClose(err)
 		case <-initDone:
 			// pass
@@ -172,72 +249,122 @@ func (l *streamListener) initStream(ctx context.Context, client TopicClient) err
 			err,
 		)))
 	}
-	l.stream = topicreadercommon.NewSyncedStream(stream)
+	l.stream = topicreadercommon.NewSyncedStream(stream, l.tracer, l.cfg.TopicReaderInfo)
 
 	initMessage := topicreadercommon.CreateInitMessage(l.cfg.Consumer, false, l.cfg.Selectors)
 	err = stream.Send(initMessage)
 	if err != nil {
-		return xerrors.WithStackTrace(fmt.Errorf("ydb: failed to send init request for read stream in the listener: %w", err))
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+			"ydb: failed to send init request for read stream in the listener: %w", err)))
 	}
 
 	resp, err := l.stream.Recv()
 	if err != nil {
-		return xerrors.WithStackTrace(fmt.Errorf(
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"ydb: failed to receive init response for read stream in the listener: %w",
 			err,
-		))
-	}
-
-	if status := resp.StatusData(); !status.Status.IsSuccess() {
-		// wrap initialization error as operation status error - for handle with retrier
-		// https://github.com/ydb-platform/ydb-go-sdk/issues/1361
-		return xerrors.WithStackTrace(fmt.Errorf(
-			"ydb: received bad status on init the topic stream listener: %v (%v)",
-			status.Status,
-			status.Issues,
-		))
+		)))
 	}
 
 	initResp, ok := resp.(*rawtopicreader.InitResponse)
 	if !ok {
-		return xerrors.WithStackTrace(fmt.Errorf(
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"bad message type on session init: %v (%v)",
 			resp,
 			reflect.TypeOf(resp),
-		))
+		)))
 	}
 
 	l.sessionID = initResp.SessionID
+	if err := ctx.Err(); err != nil {
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+			"ydb: topic listener stream init timeout: %w", err,
+		)))
+	}
 
 	return nil
 }
 
 func (l *streamListener) sendMessagesLoop(ctx context.Context) {
-	chDone := ctx.Done()
 	for {
 		select {
-		case <-chDone:
+		case <-ctx.Done():
 			return
-		case <-l.hasNewMessagesToSend:
-			var messages []rawtopicreader.ClientMessage
+		case free := <-l.freeBytes:
+			// Coalesce releases into one ReadRequest.
+			sum := l.collectPendingFreeBytes(free)
+			// We flush immediately, so there is no need to signal the send loop.
 			l.m.WithLock(func() {
-				messages = l.messagesToSend
-				if len(messages) > 0 {
-					l.messagesToSend = make([]rawtopicreader.ClientMessage, 0, cap(messages))
-				}
+				l.messagesToSend = append(l.messagesToSend, &rawtopicreader.ReadRequest{BytesSize: sum})
 			})
-
-			for _, m := range messages {
-				if err := l.stream.Send(m); err != nil {
-					l.goClose(ctx, xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
-						"ydb: failed send message by grpc to topic reader stream from listener: %w",
-						err,
-					))))
-
-					return
-				}
-			}
+			l.flushPendingMessages(ctx)
+		case <-l.hasNewMessagesToSend:
+			l.flushPendingMessages(ctx)
 		}
+	}
+}
+
+func (l *streamListener) flushPendingMessages(ctx context.Context) {
+	var messages []rawtopicreader.ClientMessage
+	l.m.WithLock(func() {
+		messages = l.messagesToSend
+		if len(messages) > 0 {
+			l.messagesToSend = make([]rawtopicreader.ClientMessage, 0, cap(messages))
+		}
+	})
+
+	if len(messages) == 0 {
+		return
+	}
+
+	logCtx := l.background.Context()
+
+	for i, m := range messages {
+		messageType := l.getMessageTypeName(m)
+
+		if err := l.stream.Send(m); err != nil {
+			// Trace send error
+			l.traceMessageSend(&logCtx, messageType, err)
+			gtrace.TopicOnListenerError(l.tracer, &logCtx, l.listenerID, l.sessionID, err)
+
+			reason := xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+				"ydb: failed send message by grpc to topic reader stream from listener: "+
+					"message_type=%s, message_index=%d, total_messages=%d: %w",
+				messageType, i, len(messages), err,
+			)))
+			l.goClose(ctx, reason)
+
+			return
+		}
+
+		// Trace successful send
+		l.traceMessageSend(&logCtx, messageType, nil)
+	}
+}
+
+// traceMessageSend provides consistent tracing for message sends
+func (l *streamListener) traceMessageSend(ctx *context.Context, messageType string, err error) {
+	// Use TopicOnListenerSendDataRequest for all message send tracing
+	gtrace.TopicOnListenerSendDataRequest(l.tracer, ctx, l.listenerID, l.sessionID, messageType, err)
+}
+
+// getMessageTypeName returns a human-readable name for the message type
+func (l *streamListener) getMessageTypeName(m rawtopicreader.ClientMessage) string {
+	switch m.(type) {
+	case *rawtopicreader.ReadRequest:
+		return "ReadRequest"
+	case *rawtopicreader.StartPartitionSessionResponse:
+		return "StartPartitionSessionResponse"
+	case *rawtopicreader.StopPartitionSessionResponse:
+		return "StopPartitionSessionResponse"
+	case *rawtopicreader.CommitOffsetRequest:
+		return "CommitOffsetRequest"
+	case *rawtopicreader.PartitionSessionStatusRequest:
+		return "PartitionSessionStatusRequest"
+	case *rawtopicreader.UpdateTokenRequest:
+		return "UpdateTokenRequest"
+	default:
+		return fmt.Sprintf("Unknown(%T)", m)
 	}
 }
 
@@ -248,39 +375,70 @@ func (l *streamListener) receiveMessagesLoop(ctx context.Context) {
 		}
 
 		mess, err := l.stream.Recv()
+
+		logCtx := ctx
 		if err != nil {
-			l.goClose(ctx, xerrors.WithStackTrace(
+			if l.closing.Load() || ctx.Err() != nil {
+				return
+			}
+
+			gtrace.TopicOnListenerReceiveMessage(l.tracer, &logCtx, l.listenerID, l.sessionID, "", 0, err)
+			gtrace.TopicOnListenerError(l.tracer, &logCtx, l.listenerID, l.sessionID, err)
+			l.goClose(ctx, xerrors.WithStackTrace(xerrors.Wrap(
 				fmt.Errorf("ydb: failed read message from the stream in the topic reader listener: %w", err),
-			))
+			)))
 
 			return
 		}
 
-		l.onReceiveServerMessage(ctx, mess)
+		messageType := reflect.TypeOf(mess).String()
+		bytesSize := 0
+		if mess, ok := mess.(*rawtopicreader.ReadResponse); ok {
+			bytesSize = mess.BytesSize
+		}
+
+		gtrace.TopicOnListenerReceiveMessage(l.tracer, &logCtx, l.listenerID, l.sessionID, messageType, bytesSize, nil)
+
+		if err := l.routeMessage(ctx, mess); err != nil {
+			gtrace.TopicOnListenerError(l.tracer, &logCtx, l.listenerID, l.sessionID, err)
+			l.goClose(ctx, err)
+		}
 	}
 }
 
-func (l *streamListener) onReceiveServerMessage(ctx context.Context, mess rawtopicreader.ServerMessage) {
-	var err error
+// routeMessage routes messages to appropriate handlers/workers
+func (l *streamListener) routeMessage(ctx context.Context, mess rawtopicreader.ServerMessage) error {
+	if l.closing.Load() {
+		return nil
+	}
+
 	switch m := mess.(type) {
 	case *rawtopicreader.StartPartitionSessionRequest:
-		err = l.onStartPartitionRequest(ctx, m)
+		return l.handleStartPartition(ctx, m)
 	case *rawtopicreader.StopPartitionSessionRequest:
-		err = l.onStopPartitionRequest(ctx, m)
+		if session, err := l.sessions.Get(m.PartitionSessionID); err == nil {
+			session.SetNoMoreMessages()
+			if !m.Graceful {
+				session.Close()
+			}
+			l.routeToWorker(session, func(worker *PartitionWorker) {
+				worker.AddRawServerMessage(session, m)
+			})
+		}
+
+		return nil
 	case *rawtopicreader.ReadResponse:
-		err = l.onReadResponse(m)
+		return l.splitAndRouteReadResponse(m)
 	case *rawtopicreader.CommitOffsetResponse:
-		err = l.onCommitOffsetResponse(m)
+		return l.onCommitResponse(m)
 	default:
-		//nolint:godox
-		// todo log
-	}
-	if err != nil {
-		l.goClose(ctx, err)
+		// Ignore unknown message types
+		return nil
 	}
 }
 
-func (l *streamListener) onStartPartitionRequest(
+// handleStartPartition creates a new worker and routes StartPartition message to it
+func (l *streamListener) handleStartPartition(
 	ctx context.Context,
 	m *rawtopicreader.StartPartitionSessionRequest,
 ) error {
@@ -295,123 +453,117 @@ func (l *streamListener) onStartPartitionRequest(
 		m.CommittedOffset,
 	)
 	if err := l.sessions.Add(session); err != nil {
-		return err
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: failed to add partition session: %w", err)))
 	}
 
-	resp := &rawtopicreader.StartPartitionSessionResponse{
-		PartitionSessionID: m.PartitionSession.PartitionSessionID,
+	// Create worker for this partition
+	worker := l.createWorkerForPartition(session)
+	if worker == nil {
+		_, _ = l.sessions.Remove(session.StreamPartitionSessionID)
+		session.Close()
+
+		return nil
 	}
 
-	event := NewPublicStartPartitionSessionEvent(
-		session.ToPublic(),
-		m.CommittedOffset.ToInt64(),
-		PublicOffsetsRange{
-			Start: m.PartitionOffsets.Start.ToInt64(),
-			End:   m.PartitionOffsets.End.ToInt64(),
-		},
-	)
-
-	err := l.handler.OnStartPartitionSessionRequest(ctx, event)
-	if err != nil {
-		return err
-	}
-
-	var userResp PublicStartPartitionSessionConfirm
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-event.confirm.Done():
-		userResp, _ = event.confirm.Get()
-	}
-
-	if userResp.readOffset != nil {
-		resp.ReadOffset.Offset.FromInt64(*userResp.readOffset)
-		resp.ReadOffset.HasValue = true
-	}
-	if userResp.CommitOffset != nil {
-		resp.CommitOffset.Offset.FromInt64(*userResp.CommitOffset)
-		resp.CommitOffset.HasValue = true
-	}
-
-	l.sendMessage(resp)
+	// Send StartPartition message to the worker
+	worker.AddRawServerMessage(session, m)
 
 	return nil
 }
 
-func (l *streamListener) onStopPartitionRequest(
-	ctx context.Context,
-	m *rawtopicreader.StopPartitionSessionRequest,
-) error {
-	session, err := l.sessions.Get(m.PartitionSessionID)
-	if err != nil {
-		return err
-	}
-
-	handlerCtx := session.Context()
-
-	event := NewPublicStopPartitionSessionEvent(
-		session.ToPublic(),
-		m.Graceful,
-		m.CommittedOffset.ToInt64(),
-	)
-
-	if err = l.handler.OnStopPartitionSessionRequest(handlerCtx, event); err != nil {
-		return err
-	}
-
-	go func() {
-		// remove partition on the confirmation or on the listener closed
-		select {
-		case <-l.background.Done():
-		case <-event.confirm.Done():
-		}
-		_, _ = l.sessions.Remove(m.PartitionSessionID)
-	}()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-event.confirm.Done():
-		// pass
-	}
-
-	if m.Graceful {
-		l.sendMessage(&rawtopicreader.StopPartitionSessionResponse{PartitionSessionID: session.StreamPartitionSessionID})
-	}
-
-	return nil
-}
-
-func (l *streamListener) onReadResponse(m *rawtopicreader.ReadResponse) error {
+// splitAndRouteReadResponse splits ReadResponse into batches and routes to workers
+func (l *streamListener) splitAndRouteReadResponse(m *rawtopicreader.ReadResponse) error {
 	batches, err := topicreadercommon.ReadRawBatchesToPublicBatches(m, l.sessions, l.cfg.Decoders)
 	if err != nil {
-		return err
+		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+			"ydb: failed to convert raw batches to public batches: %w", err)))
 	}
 
+	// Route each batch to its partition worker
 	for _, batch := range batches {
-		if err = l.handler.OnReadMessages(batch.Context(), NewPublicReadMessages(
-			topicreadercommon.BatchGetPartitionSession(batch).ToPublic(),
-			batch,
-			l,
-		)); err != nil {
-			return err
+		partitionSession := topicreadercommon.BatchGetPartitionSession(batch)
+		routed := l.routeToWorker(partitionSession, func(worker *PartitionWorker) {
+			worker.AddMessagesBatch(m.ServerMessageMetadata, batch)
+		})
+		if !routed {
+			// Worker missing: batch is dropped but buffer was already charged above.
+			// Return credit here; routeToWorker stays non-fatal for protocol mismatch.
+			l.ReadBufferRelease(batchReadBufferSize(batch))
 		}
 	}
-	l.sendDataRequest(m.BytesSize)
 
 	return nil
 }
 
-func (l *streamListener) sendCommit(b *topicreadercommon.PublicBatch) error {
-	commitRanges := topicreadercommon.CommitRanges{
-		Ranges: []topicreadercommon.CommitRange{topicreadercommon.GetCommitRange(b)},
+// onCommitResponse processes CommitOffsetResponse directly in streamListener
+// This prevents blocking commits in PartitionWorker threads
+func (l *streamListener) onCommitResponse(msg *rawtopicreader.CommitOffsetResponse) error {
+	for i := range msg.PartitionsCommittedOffsets {
+		commit := &msg.PartitionsCommittedOffsets[i]
+
+		session, err := l.sessions.Get(commit.PartitionSessionID)
+		if err != nil {
+			// Session not found - this can happen during shutdown, log but don't fail
+			continue
+		}
+
+		// Update committed offset in the session
+		session.SetCommittedOffsetForward(commit.CommittedOffset)
+
+		// Notify the syncCommitter about the commit
+		l.syncCommitter.OnCommitNotify(session, commit.CommittedOffset)
+
+		// Emit trace event - use partition context instead of background
+		logCtx := session.Context()
+		gtrace.TopicOnReaderCommittedNotify(
+			l.tracer,
+			&logCtx,
+			l.listenerID,
+			session.Topic,
+			session.PartitionID,
+			session.StreamPartitionSessionID.ToInt64(),
+			commit.CommittedOffset.ToInt64(),
+		)
 	}
 
-	return l.stream.Send(commitRanges.ToRawMessage())
+	return nil
 }
 
-func (l *streamListener) sendDataRequest(bytesCount int) {
-	l.sendMessage(&rawtopicreader.ReadRequest{BytesSize: bytesCount})
+func (l *streamListener) newCommitRequest(b *topicreadercommon.PublicBatch) batchCommit {
+	return l.syncCommitter.NewCommitRequest(topicreadercommon.GetCommitRange(b))
+}
+
+func (l *streamListener) flushCommits() error {
+	return l.syncCommitter.Flush()
+}
+
+// collectPendingFreeBytes drains all byte credits already queued in freeBytes after
+// the first one was received by sendMessagesLoop.
+func (l *streamListener) collectPendingFreeBytes(first int) int {
+	sum := first
+	for {
+		select {
+		case free := <-l.freeBytes:
+			sum += free
+		default:
+			return sum
+		}
+	}
+}
+
+// ReadBufferRelease implements ReadBufferReleaser for partition workers.
+func (l *streamListener) ReadBufferRelease(size int) {
+	// Nothing was charged for this batch — avoid a pointless ReadRequest{BytesSize: 0}.
+	if size == 0 {
+		return
+	}
+
+	// May block when freeBytes is full — intentional backpressure on slow consumers.
+	// On shutdown, skip send rather than block forever.
+	select {
+	case l.freeBytes <- size:
+	case <-l.background.Context().Done():
+	}
 }
 
 func (l *streamListener) sendMessage(m rawtopicreader.ClientMessage) {
@@ -423,19 +575,6 @@ func (l *streamListener) sendMessage(m rawtopicreader.ClientMessage) {
 	case l.hasNewMessagesToSend <- empty.Struct{}:
 	default:
 	}
-}
-
-func (l *streamListener) onCommitOffsetResponse(m *rawtopicreader.CommitOffsetResponse) error {
-	for _, partOffset := range m.PartitionsCommittedOffsets {
-		session, err := l.sessions.Get(partOffset.PartitionSessionID)
-		if err != nil {
-			return err
-		}
-
-		l.syncCommitter.OnCommitNotify(session, partOffset.CommittedOffset)
-	}
-
-	return nil
 }
 
 type confirmStorage[T any] struct {
@@ -475,4 +614,98 @@ func (c *confirmStorage[T]) Get() (val T, ok bool) {
 	}
 
 	return val, false
+}
+
+// ReadSessionID returns the current read session identifier from the server.
+func (l *streamListener) ReadSessionID() string {
+	return l.sessionID
+}
+
+// SendRaw implements MessageSender for partition workers.
+func (l *streamListener) SendRaw(msg rawtopicreader.ClientMessage) {
+	l.sendMessage(msg)
+}
+
+// onWorkerStopped handles worker stopped notifications
+func (l *streamListener) onWorkerStopped(
+	key partitionKey,
+	sessionID rawtopicreader.PartitionSessionID,
+	reason error,
+) {
+	l.m.WithLock(func() {
+		delete(l.workers, key)
+	})
+	l.goClose(l.background.Context(), reason)
+
+	// Remove corresponding session
+	_, _ = l.sessions.Remove(sessionID)
+}
+
+// createWorkerForPartition creates a new PartitionWorker for the given session
+func (l *streamListener) createWorkerForPartition(session *topicreadercommon.PartitionSession) *PartitionWorker {
+	var worker *PartitionWorker
+	var closeOnce sync.Once
+	// Reuse the partition's FIFO across sessions. Registration and startup share
+	// the shutdown lock so Close cannot wait for an unstarted worker.
+	l.m.WithLock(func() {
+		if l.closing.Load() {
+			return
+		}
+		key := partitionKey{topic: session.Topic, id: session.PartitionID}
+		if worker = l.workers[key]; worker != nil {
+			context.AfterFunc(worker.bgWorker.Context(), session.Close)
+
+			return
+		}
+		worker = NewPartitionWorker(
+			session.StreamPartitionSessionID,
+			session,
+			l,
+			l.handler,
+			func(sessionID rawtopicreader.PartitionSessionID, reason error) {
+				l.onWorkerStopped(key, sessionID, reason)
+				closeOnce.Do(func() {
+					// The callback can run in the worker goroutine, so join it elsewhere.
+					go func() {
+						err := worker.Close(context.Background(), reason)
+						l.m.WithLock(func() {
+							if err != nil {
+								l.shutdownErr = errors.Join(l.shutdownErr, err)
+							}
+						})
+						l.workerCloseWG.Done()
+					}()
+				})
+			},
+			l.tracer,
+			l.listenerID,
+			l.cfg.TopicReaderInfo,
+		)
+		l.workers[key] = worker
+		l.workerCloseWG.Add(1)
+		worker.Start(l.background.Context())
+	})
+
+	return worker
+}
+
+// routeToWorker routes a message to the appropriate worker.
+// It returns false if the worker was not found (caller may need to free buffer credit).
+func (l *streamListener) routeToWorker(
+	session *topicreadercommon.PartitionSession,
+	routeFunc func(*PartitionWorker),
+) bool {
+	// Find worker by session
+	var targetWorker *PartitionWorker
+	l.m.WithLock(func() {
+		targetWorker = l.workers[partitionKey{topic: session.Topic, id: session.PartitionID}]
+	})
+
+	if targetWorker != nil {
+		routeFunc(targetWorker)
+
+		return true
+	}
+
+	return false
 }

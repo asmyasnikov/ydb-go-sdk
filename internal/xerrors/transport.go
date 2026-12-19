@@ -3,14 +3,16 @@ package xerrors
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 )
 
 type transportError struct {
@@ -83,11 +85,26 @@ func (e *transportError) Unwrap() error {
 	return e.err
 }
 
+// isMessageLargerThanMax reports whether the error describes a gRPC message that
+// exceeds the configured send/receive size limit.  Such errors are always
+// non-retryable because the payload size does not change between attempts.
+func (e *transportError) isMessageLargerThanMax() bool {
+	msg := e.status.Message()
+
+	return strings.Contains(msg, " message larger than max") ||
+		strings.Contains(msg, "message after decompression larger than max") ||
+		strings.Contains(msg, "grpc: message too large (")
+}
+
 func (e *transportError) Type() Type {
 	switch e.status.Code() {
-	case
-		grpcCodes.Aborted,
-		grpcCodes.ResourceExhausted:
+	case grpcCodes.ResourceExhausted:
+		if e.isMessageLargerThanMax() {
+			return TypeNonRetryable
+		}
+
+		return TypeRetryable
+	case grpcCodes.Aborted:
 		return TypeRetryable
 	case
 		grpcCodes.Internal,
@@ -109,10 +126,20 @@ func (e *transportError) BackoffType() backoff.Type {
 		grpcCodes.Unavailable:
 		return backoff.TypeFast
 	case grpcCodes.ResourceExhausted:
+		if e.isMessageLargerThanMax() {
+			return backoff.TypeInstant
+		}
+
 		return backoff.TypeSlow
 	default:
-		return backoff.TypeNoBackoff
+		return backoff.TypeInstant
 	}
+}
+
+func IsNonRetryableTransportError(err error) bool {
+	transport := TransportError(err)
+
+	return transport != nil && transport.Type() == TypeNonRetryable
 }
 
 // IsTransportError reports whether err is transportError with given grpc codes
@@ -130,10 +157,8 @@ func IsTransportError(err error, codes ...grpcCodes.Code) bool {
 		if len(codes) == 0 {
 			return true
 		}
-		for _, code := range codes {
-			if status.Code() == code {
-				return true
-			}
+		if slices.Contains(codes, status.Code()) {
+			return true
 		}
 	}
 

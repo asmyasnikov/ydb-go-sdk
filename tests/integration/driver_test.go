@@ -29,11 +29,13 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
+	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/log"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
@@ -42,8 +44,7 @@ import (
 )
 
 //nolint:gocyclo
-func TestDriver(sourceTest *testing.T) {
-	t := xtest.MakeSyncedTest(sourceTest)
+func TestDriver(t *testing.T) {
 	const sumColumn = "sum"
 	var (
 		userAgent     = "connection user agent"
@@ -89,7 +90,7 @@ func TestDriver(sourceTest *testing.T) {
 		ctx = meta.WithTraceParent(xtest.Context(t), traceParentID)
 	)
 
-	t.RunSynced("ydb.New", func(t *xtest.SyncedTest) {
+	t.Run("ydb.New", func(t *testing.T) {
 		db, err := ydb.New(ctx, //nolint:gocritic
 			ydb.WithConnectionString(os.Getenv("YDB_CONNECTION_STRING")),
 			ydb.WithAccessTokenCredentials(
@@ -116,7 +117,7 @@ func TestDriver(sourceTest *testing.T) {
 			}
 		}()
 	})
-	t.RunSynced("ydb.Open", func(t *xtest.SyncedTest) {
+	t.Run("ydb.Open", func(t *testing.T) {
 		db, err := ydb.Open(ctx,
 			os.Getenv("YDB_CONNECTION_STRING"),
 			ydb.WithAccessTokenCredentials(
@@ -170,7 +171,7 @@ func TestDriver(sourceTest *testing.T) {
 				t.Fatalf("close failed: %+v", e)
 			}
 		}()
-		t.RunSynced("WithStaticCredentials", func(t *xtest.SyncedTest) {
+		t.Run("WithStaticCredentials", func(t *testing.T) {
 			db, err := ydb.Open(ctx,
 				os.Getenv("YDB_CONNECTION_STRING"),
 				ydb.WithAccessTokenCredentials(
@@ -188,8 +189,8 @@ func TestDriver(sourceTest *testing.T) {
 			defer func() {
 				_ = db.Query().Exec(ctx, `DROP USER test`)
 			}()
-			t.RunSynced("UsingConnectionString", func(t *xtest.SyncedTest) {
-				t.RunSynced("HappyWay", func(t *xtest.SyncedTest) {
+			t.Run("UsingConnectionString", func(t *testing.T) {
+				t.Run("HappyWay", func(t *testing.T) {
 					u, err := url.Parse(os.Getenv("YDB_CONNECTION_STRING"))
 					require.NoError(t, err)
 					u.User = url.UserPassword("test", "password")
@@ -205,7 +206,7 @@ func TestDriver(sourceTest *testing.T) {
 					err = row.Scan(&v)
 					require.NoError(t, err)
 					tableName := path.Join(db.Name(), t.Name(), "test")
-					t.RunSynced("CreateTable", func(t *xtest.SyncedTest) {
+					t.Run("CreateTable", func(t *testing.T) {
 						err := db.Query().Exec(ctx, fmt.Sprintf(`
 							CREATE TABLE IF NOT EXISTS %s (
 								id Uint64,
@@ -215,7 +216,7 @@ func TestDriver(sourceTest *testing.T) {
 						)
 						require.NoError(t, err)
 					})
-					t.RunSynced("DescribeTable", func(t *xtest.SyncedTest) {
+					t.Run("DescribeTable", func(t *testing.T) {
 						var d options.Description
 						err := db.Table().Do(ctx, func(ctx context.Context, s table.Session) error {
 							d, err = s.DescribeTable(ctx, tableName)
@@ -233,7 +234,7 @@ func TestDriver(sourceTest *testing.T) {
 						require.Equal(t, []string{"id"}, d.PrimaryKey)
 					})
 				})
-				t.RunSynced("WrongLogin", func(t *xtest.SyncedTest) {
+				t.Run("WrongLogin", func(t *testing.T) {
 					u, err := url.Parse(os.Getenv("YDB_CONNECTION_STRING"))
 					require.NoError(t, err)
 					u.User = url.UserPassword("wrong_login", "password")
@@ -242,7 +243,7 @@ func TestDriver(sourceTest *testing.T) {
 					require.Nil(t, db)
 					require.True(t, credentials.IsAccessError(err))
 				})
-				t.RunSynced("WrongPassword", func(t *xtest.SyncedTest) {
+				t.Run("WrongPassword", func(t *testing.T) {
 					u, err := url.Parse(os.Getenv("YDB_CONNECTION_STRING"))
 					require.NoError(t, err)
 					u.User = url.UserPassword("test", "wrong_password")
@@ -252,9 +253,9 @@ func TestDriver(sourceTest *testing.T) {
 					require.True(t, credentials.IsAccessError(err))
 				})
 			})
-			t.RunSynced("UsingExplicitStaticCredentials", func(t *xtest.SyncedTest) {
-				t.RunSynced("HappyWay", func(t *xtest.SyncedTest) {
-					t.RunSynced("WithStaticCredentials", func(t *xtest.SyncedTest) {
+			t.Run("UsingExplicitStaticCredentials", func(t *testing.T) {
+				t.Run("HappyWay", func(t *testing.T) {
+					t.Run("WithStaticCredentials", func(t *testing.T) {
 						db, err := ydb.Open(ctx,
 							os.Getenv("YDB_CONNECTION_STRING"),
 							ydb.WithStaticCredentials("test", "password"),
@@ -264,7 +265,7 @@ func TestDriver(sourceTest *testing.T) {
 							_ = db.Close(ctx)
 						}()
 						tableName := path.Join(db.Name(), t.Name(), "test")
-						t.RunSynced("CreateTable", func(t *xtest.SyncedTest) {
+						t.Run("CreateTable", func(t *testing.T) {
 							err := db.Query().Exec(ctx, fmt.Sprintf(`
 								CREATE TABLE IF NOT EXISTS %s (
 									id Uint64,
@@ -274,14 +275,14 @@ func TestDriver(sourceTest *testing.T) {
 							)
 							require.NoError(t, err)
 						})
-						t.RunSynced("Query", func(t *xtest.SyncedTest) {
+						t.Run("Query", func(t *testing.T) {
 							row, err := db.Query().QueryRow(ctx, `SELECT 1`)
 							require.NoError(t, err)
 							var v int
 							err = row.Scan(&v)
 							require.NoError(t, err)
 						})
-						t.RunSynced("DescribeTable", func(t *xtest.SyncedTest) {
+						t.Run("DescribeTable", func(t *testing.T) {
 							var d options.Description
 							err := db.Table().Do(ctx, func(ctx context.Context, s table.Session) error {
 								d, err = s.DescribeTable(ctx, tableName)
@@ -299,8 +300,8 @@ func TestDriver(sourceTest *testing.T) {
 							require.Equal(t, []string{"id"}, d.PrimaryKey)
 						})
 					})
-					t.RunSynced("WithStaticCredentialsLogin+WithStaticCredentialsPassword",
-						func(t *xtest.SyncedTest) {
+					t.Run("WithStaticCredentialsLogin+WithStaticCredentialsPassword",
+						func(t *testing.T) {
 							db, err := ydb.Open(ctx,
 								os.Getenv("YDB_CONNECTION_STRING"),
 								ydb.WithStaticCredentialsLogin("test"),
@@ -311,7 +312,7 @@ func TestDriver(sourceTest *testing.T) {
 								_ = db.Close(ctx)
 							}()
 							tableName := path.Join(db.Name(), t.Name(), "test")
-							t.RunSynced("CreateTable", func(t *xtest.SyncedTest) {
+							t.Run("CreateTable", func(t *testing.T) {
 								err := db.Query().Exec(ctx, fmt.Sprintf(`
 							CREATE TABLE IF NOT EXISTS %s (
 								id Uint64,
@@ -321,14 +322,14 @@ func TestDriver(sourceTest *testing.T) {
 								)
 								require.NoError(t, err)
 							})
-							t.RunSynced("Query", func(t *xtest.SyncedTest) {
+							t.Run("Query", func(t *testing.T) {
 								row, err := db.Query().QueryRow(ctx, `SELECT 1`)
 								require.NoError(t, err)
 								var v int
 								err = row.Scan(&v)
 								require.NoError(t, err)
 							})
-							t.RunSynced("DescribeTable", func(t *xtest.SyncedTest) {
+							t.Run("DescribeTable", func(t *testing.T) {
 								var d options.Description
 								err := db.Table().Do(ctx, func(ctx context.Context, s table.Session) error {
 									d, err = s.DescribeTable(ctx, tableName)
@@ -347,7 +348,7 @@ func TestDriver(sourceTest *testing.T) {
 							})
 						})
 				})
-				t.RunSynced("WrongLogin", func(t *xtest.SyncedTest) {
+				t.Run("WrongLogin", func(t *testing.T) {
 					db, err := ydb.Open(ctx,
 						os.Getenv("YDB_CONNECTION_STRING"),
 						ydb.WithStaticCredentials("wrong_user", "password"),
@@ -356,7 +357,7 @@ func TestDriver(sourceTest *testing.T) {
 					require.Nil(t, db)
 					require.True(t, credentials.IsAccessError(err))
 				})
-				t.RunSynced("WrongPassword", func(t *xtest.SyncedTest) {
+				t.Run("WrongPassword", func(t *testing.T) {
 					db, err := ydb.Open(ctx,
 						os.Getenv("YDB_CONNECTION_STRING"),
 						ydb.WithStaticCredentials("test", "wrong_password"),
@@ -367,7 +368,7 @@ func TestDriver(sourceTest *testing.T) {
 				})
 			})
 		})
-		t.RunSynced("With", func(t *xtest.SyncedTest) {
+		t.Run("With", func(t *testing.T) {
 			t.Run("WithSharedBalancer", func(t *testing.T) {
 				child, err := db.With(ctx, ydb.WithSharedBalancer(db))
 				require.NoError(t, err)
@@ -621,6 +622,32 @@ func TestZeroDialTimeout(t *testing.T) {
 	if !ydb.IsTransportError(err, grpcCodes.DeadlineExceeded) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	}
+}
+
+func TestPinExcludedDiscoveryEndpoint(t *testing.T) {
+	scope := newScope(t)
+	db := scope.Driver(ydb.WithBalancer(balancers.Prefer(balancers.RandomChoice(), func(balancers.Endpoint) bool {
+		return false
+	})))
+	ctx, cancel := context.WithTimeout(scope.Ctx, 10*time.Second)
+	defer cancel()
+
+	endpoints, err := db.Discovery().Discover(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, endpoints)
+
+	client := Ydb_Discovery_V1.NewDiscoveryServiceClient(ydb.GRPCConn(db))
+	request := &Ydb_Discovery.ListEndpointsRequest{Database: db.Name()}
+	_, err = client.ListEndpoints(ctx, request)
+	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
+
+	pinned := balancers.WithNodeID(ctx, endpoints[0].NodeID())
+	response, err := client.ListEndpoints(pinned, request)
+	require.NoError(t, err)
+	require.Equal(t, Ydb.StatusIds_SUCCESS, response.GetOperation().GetStatus())
+
+	_, err = client.ListEndpoints(ctx, request)
+	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
 }
 
 func TestClusterDiscoveryRetry(t *testing.T) {

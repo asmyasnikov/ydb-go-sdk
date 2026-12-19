@@ -10,8 +10,205 @@ import (
 	context "context"
 	reflect "reflect"
 
+	topicreadercommon "github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	gomock "go.uber.org/mock/gomock"
 )
+
+// MockbatchCommit is a mock of batchCommit interface.
+type MockbatchCommit struct {
+	ctrl     *gomock.Controller
+	recorder *MockbatchCommitMockRecorder
+}
+
+// MockbatchCommitMockRecorder is the mock recorder for MockbatchCommit.
+type MockbatchCommitMockRecorder struct {
+	mock *MockbatchCommit
+}
+
+// NewMockbatchCommit creates a new mock instance.
+func NewMockbatchCommit(ctrl *gomock.Controller) *MockbatchCommit {
+	mock := &MockbatchCommit{ctrl: ctrl}
+	mock.recorder = &MockbatchCommitMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockbatchCommit) EXPECT() *MockbatchCommitMockRecorder {
+	return m.recorder
+}
+
+// Confirm mocks base method.
+func (m *MockbatchCommit) Confirm() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Confirm")
+}
+
+// Confirm indicates an expected call of Confirm.
+func (mr *MockbatchCommitMockRecorder) Confirm() *MockbatchCommitConfirmCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Confirm", reflect.TypeOf((*MockbatchCommit)(nil).Confirm))
+	return &MockbatchCommitConfirmCall{Call: call}
+}
+
+// MockbatchCommitConfirmCall wrap *gomock.Call
+type MockbatchCommitConfirmCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockbatchCommitConfirmCall) Return() *MockbatchCommitConfirmCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockbatchCommitConfirmCall) Do(f func()) *MockbatchCommitConfirmCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockbatchCommitConfirmCall) DoAndReturn(f func()) *MockbatchCommitConfirmCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// Wait mocks base method.
+func (m *MockbatchCommit) Wait(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Wait", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Wait indicates an expected call of Wait.
+func (mr *MockbatchCommitMockRecorder) Wait(ctx any) *MockbatchCommitWaitCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Wait", reflect.TypeOf((*MockbatchCommit)(nil).Wait), ctx)
+	return &MockbatchCommitWaitCall{Call: call}
+}
+
+// MockbatchCommitWaitCall wrap *gomock.Call
+type MockbatchCommitWaitCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockbatchCommitWaitCall) Return(arg0 error) *MockbatchCommitWaitCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockbatchCommitWaitCall) Do(f func(context.Context) error) *MockbatchCommitWaitCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockbatchCommitWaitCall) DoAndReturn(f func(context.Context) error) *MockbatchCommitWaitCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// MockCommitHandler is a mock of CommitHandler interface.
+type MockCommitHandler struct {
+	ctrl     *gomock.Controller
+	recorder *MockCommitHandlerMockRecorder
+}
+
+// MockCommitHandlerMockRecorder is the mock recorder for MockCommitHandler.
+type MockCommitHandlerMockRecorder struct {
+	mock *MockCommitHandler
+}
+
+// NewMockCommitHandler creates a new mock instance.
+func NewMockCommitHandler(ctrl *gomock.Controller) *MockCommitHandler {
+	mock := &MockCommitHandler{ctrl: ctrl}
+	mock.recorder = &MockCommitHandlerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockCommitHandler) EXPECT() *MockCommitHandlerMockRecorder {
+	return m.recorder
+}
+
+// flushCommits mocks base method.
+func (m *MockCommitHandler) flushCommits() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "flushCommits")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// flushCommits indicates an expected call of flushCommits.
+func (mr *MockCommitHandlerMockRecorder) flushCommits() *MockCommitHandlerflushCommitsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "flushCommits", reflect.TypeOf((*MockCommitHandler)(nil).flushCommits))
+	return &MockCommitHandlerflushCommitsCall{Call: call}
+}
+
+// MockCommitHandlerflushCommitsCall wrap *gomock.Call
+type MockCommitHandlerflushCommitsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockCommitHandlerflushCommitsCall) Return(arg0 error) *MockCommitHandlerflushCommitsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockCommitHandlerflushCommitsCall) Do(f func() error) *MockCommitHandlerflushCommitsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockCommitHandlerflushCommitsCall) DoAndReturn(f func() error) *MockCommitHandlerflushCommitsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// newCommitRequest mocks base method.
+func (m *MockCommitHandler) newCommitRequest(b *topicreadercommon.PublicBatch) batchCommit {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "newCommitRequest", b)
+	ret0, _ := ret[0].(batchCommit)
+	return ret0
+}
+
+// newCommitRequest indicates an expected call of newCommitRequest.
+func (mr *MockCommitHandlerMockRecorder) newCommitRequest(b any) *MockCommitHandlernewCommitRequestCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "newCommitRequest", reflect.TypeOf((*MockCommitHandler)(nil).newCommitRequest), b)
+	return &MockCommitHandlernewCommitRequestCall{Call: call}
+}
+
+// MockCommitHandlernewCommitRequestCall wrap *gomock.Call
+type MockCommitHandlernewCommitRequestCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockCommitHandlernewCommitRequestCall) Return(arg0 batchCommit) *MockCommitHandlernewCommitRequestCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockCommitHandlernewCommitRequestCall) Do(f func(*topicreadercommon.PublicBatch) batchCommit) *MockCommitHandlernewCommitRequestCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockCommitHandlernewCommitRequestCall) DoAndReturn(f func(*topicreadercommon.PublicBatch) batchCommit) *MockCommitHandlernewCommitRequestCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
 
 // MockEventHandler is a mock of EventHandler interface.
 type MockEventHandler struct {

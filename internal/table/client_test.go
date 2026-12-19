@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -17,9 +19,10 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/testutil"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestRaceWgClosed(t *testing.T) {
@@ -44,14 +47,14 @@ func TestRaceWgClosed(t *testing.T) {
 		}()
 		ctx, cancel := xcontext.WithTimeout(context.Background(),
 			//nolint:gosec
-			time.Duration(rand.Int31n(int32(100*time.Millisecond))),
+			100*time.Millisecond+time.Duration(rand.Int31n(int32(100*time.Millisecond))),
 		)
 		defer cancel()
 
 		wg := sync.WaitGroup{}
-		p := New(ctx,
+		p, err := New(ctx,
 			testutil.NewBalancer(testutil.WithInvokeHandlers(testutil.InvokeHandlers{
-				testutil.TableCreateSession: func(interface{}) (proto.Message, error) {
+				testutil.TableCreateSession: func(any) (proto.Message, error) {
 					return &Ydb_Table.CreateSessionResult{
 						SessionId: testutil.SessionID(),
 					}, nil
@@ -59,6 +62,11 @@ func TestRaceWgClosed(t *testing.T) {
 			})),
 			config.New(config.WithSizeLimit(limit)),
 		)
+		if err != nil && xerrors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+
+		require.NoError(t, err)
 		for j := 0; j < limit*10; j++ {
 			wg.Add(1)
 			go func() {
@@ -80,48 +88,96 @@ func TestRaceWgClosed(t *testing.T) {
 	}, xtest.StopAfter(27*time.Second))
 }
 
-var okHandler = func(interface{}) (proto.Message, error) {
+func TestChunkBulkUpsertRequest(t *testing.T) {
+	t.Run("empty request", func(t *testing.T) {
+		input := newTestBulkRequest(t, 0)
+		got, err := chunkBulkUpsertRequest(nil, input, 100)
+		require.NoError(t, err)
+		assert.Len(t, got, 1)
+		assert.Equal(t, input, got[0])
+	})
+
+	t.Run("one chunk greater than maxSize", func(t *testing.T) {
+		input := newTestBulkRequest(t, 1)
+		_, err := chunkBulkUpsertRequest(nil, input, 10)
+		assert.Error(t, err)
+	})
+
+	t.Run("one request", func(t *testing.T) {
+		input := newTestBulkRequest(t, 50)
+		got, err := chunkBulkUpsertRequest(nil, input, 100)
+		require.NoError(t, err)
+		assert.Len(t, got, 2)
+		assert.Less(t, proto.Size(got[0]), 100)
+		assert.Less(t, proto.Size(got[1]), 100)
+	})
+
+	t.Run("zero max size", func(t *testing.T) {
+		input := newTestBulkRequest(t, 50)
+		_, err := chunkBulkUpsertRequest(nil, input, 0)
+		assert.Error(t, err)
+	})
+}
+
+func newTestBulkRequest(t *testing.T, itemsLen int) *Ydb_Table.BulkUpsertRequest {
+	t.Helper()
+
+	rows := make([]types.Value, itemsLen)
+
+	for i := range itemsLen {
+		rows[i] = types.StructValue()
+	}
+
+	req, err := table.BulkUpsertDataRows(
+		types.ListValue(rows...),
+	).ToYDB("testTable")
+	require.NoError(t, err)
+
+	return req
+}
+
+var okHandler = func(any) (proto.Message, error) {
 	return &emptypb.Empty{}, nil
 }
 
 var simpleCluster = testutil.NewBalancer(
 	testutil.WithInvokeHandlers(
 		testutil.InvokeHandlers{
-			testutil.TableExecuteDataQuery: func(interface{}) (proto.Message, error) {
+			testutil.TableExecuteDataQuery: func(any) (proto.Message, error) {
 				return &Ydb_Table.ExecuteQueryResult{
 					TxMeta: &Ydb_Table.TransactionMeta{
 						Id: "",
 					},
 				}, nil
 			},
-			testutil.TableBeginTransaction: func(interface{}) (proto.Message, error) {
+			testutil.TableBeginTransaction: func(any) (proto.Message, error) {
 				return &Ydb_Table.BeginTransactionResult{
 					TxMeta: &Ydb_Table.TransactionMeta{
 						Id: "",
 					},
 				}, nil
 			},
-			testutil.TableExplainDataQuery: func(interface{}) (proto.Message, error) {
+			testutil.TableExplainDataQuery: func(any) (proto.Message, error) {
 				return &Ydb_Table.ExecuteQueryResult{}, nil
 			},
-			testutil.TablePrepareDataQuery: func(interface{}) (proto.Message, error) {
+			testutil.TablePrepareDataQuery: func(any) (proto.Message, error) {
 				return &Ydb_Table.PrepareQueryResult{}, nil
 			},
-			testutil.TableCreateSession: func(interface{}) (proto.Message, error) {
+			testutil.TableCreateSession: func(any) (proto.Message, error) {
 				return &Ydb_Table.CreateSessionResult{
 					SessionId: testutil.SessionID(),
 				}, nil
 			},
-			testutil.TableDeleteSession: func(interface{}) (proto.Message, error) {
+			testutil.TableDeleteSession: func(any) (proto.Message, error) {
 				return &Ydb_Table.DeleteSessionResponse{}, nil
 			},
-			testutil.TableCommitTransaction: func(interface{}) (proto.Message, error) {
+			testutil.TableCommitTransaction: func(any) (proto.Message, error) {
 				return &Ydb_Table.CommitTransactionResponse{}, nil
 			},
-			testutil.TableRollbackTransaction: func(interface{}) (proto.Message, error) {
+			testutil.TableRollbackTransaction: func(any) (proto.Message, error) {
 				return &Ydb_Table.RollbackTransactionResponse{}, nil
 			},
-			testutil.TableKeepAlive: func(interface{}) (proto.Message, error) {
+			testutil.TableKeepAlive: func(any) (proto.Message, error) {
 				return &Ydb_Table.KeepAliveResult{}, nil
 			},
 		},

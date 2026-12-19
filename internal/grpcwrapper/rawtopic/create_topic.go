@@ -6,6 +6,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawoptional"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawydb"
 )
@@ -14,7 +15,7 @@ type CreateTopicRequest struct {
 	OperationParams rawydb.OperationParams
 
 	Path                              string
-	PartitionSettings                 PartitioningSettings
+	PartitioningSettings              PartitioningSettings
 	RetentionPeriod                   time.Duration
 	RetentionStorageMB                int64
 	SupportedCodecs                   rawtopiccommon.SupportedCodecs
@@ -23,12 +24,14 @@ type CreateTopicRequest struct {
 	Attributes                        map[string]string
 	Consumers                         []Consumer
 	MeteringMode                      MeteringMode
+	MetricsLevel                      rawoptional.Uint32
 }
 
 func (req *CreateTopicRequest) ToProto() *Ydb_Topic.CreateTopicRequest {
 	proto := &Ydb_Topic.CreateTopicRequest{
+		OperationParams:      req.OperationParams.ToProto(),
 		Path:                 req.Path,
-		PartitioningSettings: req.PartitionSettings.ToProto(),
+		PartitioningSettings: req.PartitioningSettings.ToProto(),
 	}
 
 	if req.RetentionPeriod != 0 {
@@ -46,6 +49,8 @@ func (req *CreateTopicRequest) ToProto() *Ydb_Topic.CreateTopicRequest {
 	}
 
 	proto.MeteringMode = Ydb_Topic.MeteringMode(req.MeteringMode)
+
+	proto.MetricsLevel = req.MetricsLevel.ToProto()
 
 	return proto
 }

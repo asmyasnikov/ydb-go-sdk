@@ -5,35 +5,122 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
 
-type DecoderMap struct {
-	m map[rawtopiccommon.Codec]PublicCreateDecoderFunc
+type PublicResettableReader interface {
+	io.Reader
+	Reset(rd io.Reader) error
 }
 
-func NewDecoderMap() DecoderMap {
-	return DecoderMap{
-		m: map[rawtopiccommon.Codec]PublicCreateDecoderFunc{
-			rawtopiccommon.CodecRaw: func(input io.Reader) (io.Reader, error) {
-				return input, nil
-			},
-			rawtopiccommon.CodecGzip: func(input io.Reader) (io.Reader, error) {
-				return gzip.NewReader(input)
-			},
-		},
+type resettableDecoderPool struct {
+	pool sync.Pool
+}
+
+func (p *resettableDecoderPool) Get() PublicResettableReader {
+	dec, _ := p.pool.Get().(PublicResettableReader)
+
+	return dec
+}
+
+func (p *resettableDecoderPool) Put(rd PublicResettableReader) {
+	p.pool.Put(rd)
+}
+
+type resettableDecoderWrapper struct {
+	rd     PublicResettableReader
+	pool   *resettableDecoderPool
+	closed bool
+}
+
+func wrapResettableDecoder(rd PublicResettableReader, pool *resettableDecoderPool) *resettableDecoderWrapper {
+	return &resettableDecoderWrapper{
+		rd:     rd,
+		pool:   pool,
+		closed: false,
 	}
 }
 
-func (m *DecoderMap) AddDecoder(codec rawtopiccommon.Codec, createFunc PublicCreateDecoderFunc) {
-	m.m[codec] = createFunc
+func (w *resettableDecoderWrapper) Read(p []byte) (n int, err error) {
+	if w.closed {
+		return 0, io.EOF
+	}
+
+	n, err = w.rd.Read(p)
+	if errors.Is(err, io.EOF) {
+		w.Close()
+	}
+
+	return n, err
 }
 
-func (m *DecoderMap) Decode(codec rawtopiccommon.Codec, input io.Reader) (io.Reader, error) {
-	if f := m.m[codec]; f != nil {
-		return f(input)
+func (w *resettableDecoderWrapper) Close() error {
+	if !w.closed {
+		w.closed = true
+		w.pool.Put(w.rd)
+		w.rd = nil
+		w.pool = nil
+	}
+
+	return nil
+}
+
+type decoderCreator struct {
+	create PublicCreateDecoderFunc
+	pool   resettableDecoderPool
+}
+
+func (c *decoderCreator) getDecoder(input io.Reader) (io.Reader, error) {
+	if rd := c.pool.Get(); rd != nil {
+		if err := rd.Reset(input); err != nil {
+			return nil, err
+		}
+
+		return wrapResettableDecoder(rd, &c.pool), nil
+	}
+
+	dec, err := c.create(input)
+	if err != nil {
+		return nil, err
+	}
+
+	if rd, ok := dec.(PublicResettableReader); ok {
+		return wrapResettableDecoder(rd, &c.pool), nil
+	}
+
+	return dec, nil
+}
+
+type MultiDecoder struct {
+	m map[rawtopiccommon.Codec]*decoderCreator
+}
+
+func NewMultiDecoder() *MultiDecoder {
+	md := &MultiDecoder{
+		m: make(map[rawtopiccommon.Codec]*decoderCreator),
+	}
+
+	md.AddDecoder(rawtopiccommon.CodecGzip, func(input io.Reader) (io.Reader, error) {
+		return gzip.NewReader(input)
+	})
+
+	return md
+}
+
+func (d *MultiDecoder) AddDecoder(codec rawtopiccommon.Codec, createFunc PublicCreateDecoderFunc) {
+	d.m[codec] = &decoderCreator{create: createFunc}
+}
+
+func (d *MultiDecoder) Decode(codec rawtopiccommon.Codec, input io.Reader) (io.Reader, error) {
+	if creator, ok := d.m[codec]; ok {
+		return creator.getDecoder(input)
+	}
+
+	if codec == rawtopiccommon.CodecRaw {
+		return input, nil
 	}
 
 	return nil, xerrors.WithStackTrace(xerrors.Wrap(

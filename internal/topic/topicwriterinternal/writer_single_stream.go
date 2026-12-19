@@ -9,8 +9,11 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -23,18 +26,20 @@ type SingleStreamWriterConfig struct {
 
 	stream                RawTopicWriterStream
 	queue                 *messageQueue
-	encodersMap           *MultiEncoder
+	encodersMap           *topicwritercommon.MultiEncoder
 	getLastSeqNum         bool
 	reconnectorInstanceID string
+	endpoint              trace.EndpointInfo
 }
 
 func newSingleStreamWriterConfig(
 	common WritersCommonConfig, //nolint:gocritic
 	stream RawTopicWriterStream,
 	queue *messageQueue,
-	encodersMap *MultiEncoder,
+	encodersMap *topicwritercommon.MultiEncoder,
 	getLastSeqNum bool,
 	reconnectorID string,
+	endpoint trace.EndpointInfo,
 ) SingleStreamWriterConfig {
 	return SingleStreamWriterConfig{
 		WritersCommonConfig:   common,
@@ -43,12 +48,13 @@ func newSingleStreamWriterConfig(
 		encodersMap:           encodersMap,
 		getLastSeqNum:         getLastSeqNum,
 		reconnectorInstanceID: reconnectorID,
+		endpoint:              endpoint,
 	}
 }
 
 type SingleStreamWriter struct {
 	cfg                 SingleStreamWriterConfig
-	Encoder             EncoderSelector
+	Encoder             topicwritercommon.EncoderSelector
 	background          background.Worker
 	CodecsFromServer    rawtopiccommon.SupportedCodecs
 	allowedCodecs       rawtopiccommon.SupportedCodecs
@@ -125,8 +131,17 @@ func (w *SingleStreamWriter) start() {
 }
 
 func (w *SingleStreamWriter) initStream() (err error) {
-	traceOnDone := trace.TopicOnWriterInitStream(w.cfg.Tracer, w.cfg.reconnectorInstanceID, w.cfg.topic, w.cfg.producerID)
-	defer func() { traceOnDone(w.SessionID, err) }()
+	logCtx := w.cfg.LogContext
+	traceOnDone := gtrace.TopicOnWriterInitStream(
+		w.cfg.Tracer,
+		&logCtx,
+		w.cfg.reconnectorInstanceID,
+		w.cfg.topic,
+		w.cfg.producerID,
+	)
+	defer func() {
+		traceOnDone(w.SessionID, w.cfg.endpoint, err)
+	}()
 
 	req := w.createInitRequest()
 	if err = w.cfg.stream.Send(&req); err != nil {
@@ -148,7 +163,8 @@ func (w *SingleStreamWriter) initStream() (err error) {
 		return xerrors.WithStackTrace(errNoAllowedCodecs)
 	}
 
-	w.Encoder = NewEncoderSelector(
+	w.Encoder = topicwritercommon.NewEncoderSelector(
+		w.cfg.LogContext,
 		w.cfg.encodersMap,
 		w.allowedCodecs,
 		w.cfg.compressorCount,
@@ -171,7 +187,7 @@ func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {
 		Path:             w.cfg.topic,
 		ProducerID:       w.cfg.producerID,
 		WriteSessionMeta: w.cfg.writerMeta,
-		Partitioning:     w.cfg.defaultPartitioning,
+		Partitioning:     w.cfg.partitioning,
 		GetLastSeqNo:     w.cfg.getLastSeqNum,
 	}
 }
@@ -192,6 +208,15 @@ func (w *SingleStreamWriter) receiveMessagesLoop(ctx context.Context) {
 
 		switch m := mess.(type) {
 		case *rawtopicwriter.WriteResult:
+			logCtx := w.cfg.LogContext
+			gtrace.TopicOnWriterReceiveResult(
+				w.cfg.Tracer,
+				&logCtx,
+				w.cfg.reconnectorInstanceID,
+				w.SessionID,
+				m.PartitionID,
+				m,
+			)
 			if err = w.cfg.queue.AcksReceived(m.Acks); err != nil && !errors.Is(err, errCloseClosedMessageQueue) {
 				reason := xerrors.WithStackTrace(err)
 				closeCtx, closeCtxCancel := xcontext.WithCancel(ctx)
@@ -203,15 +228,19 @@ func (w *SingleStreamWriter) receiveMessagesLoop(ctx context.Context) {
 		case *rawtopicwriter.UpdateTokenResponse:
 			// pass
 		default:
-			trace.TopicOnWriterReadUnknownGrpcMessage(
-				w.cfg.Tracer,
-				w.cfg.reconnectorInstanceID,
-				w.SessionID,
-				xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
-					"ydb: unexpected message type in stream reader: %v",
-					reflect.TypeOf(m),
-				))),
-			)
+			{
+				logCtx := w.cfg.LogContext
+				gtrace.TopicOnWriterReadUnknownGrpcMessage(
+					w.cfg.Tracer,
+					&logCtx,
+					w.cfg.reconnectorInstanceID,
+					w.SessionID,
+					xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+						"ydb: unexpected message type in stream reader: %v",
+						reflect.TypeOf(m),
+					))),
+				)
+			}
 		}
 	}
 }
@@ -232,16 +261,20 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 			return
 		}
 
-		onSentComplete := trace.TopicOnWriterSendMessages(
+		err = sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
+
+		logCtx := w.cfg.LogContext
+		onSentComplete := gtrace.TopicOnWriterSendMessages(
 			w.cfg.Tracer,
+			&logCtx,
 			w.cfg.reconnectorInstanceID,
 			w.SessionID,
 			targetCodec.ToInt32(),
 			messages[0].SeqNo,
 			len(messages),
 		)
-		err = sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
 		onSentComplete(err)
+
 		if err != nil {
 			err = xerrors.WithStackTrace(fmt.Errorf("ydb: error send message to topic stream: %w", err))
 			_ = w.close(ctx, err)
@@ -289,12 +322,13 @@ func (w *SingleStreamWriter) sendUpdateToken(ctx context.Context) (err error) {
 	return stream.Send(req)
 }
 
-//go:generate mockgen -destination raw_topic_writer_stream_mock_test.go --typed -package topicwriterinternal -write_package_comment=false github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal RawTopicWriterStream
+//go:generate mockgen -destination writer_raw_stream_mock_test.go --typed -package topicwriterinternal -write_package_comment=false github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal RawTopicWriterStream
 
 type RawTopicWriterStream interface {
 	Recv() (rawtopicwriter.ServerMessage, error)
 	Send(mess rawtopicwriter.ClientMessage) error
 	CloseSend() error
+	Endpoint() endpoint.Endpoint
 }
 
 func sendMessagesToStream(

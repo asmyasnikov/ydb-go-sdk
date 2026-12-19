@@ -1,9 +1,13 @@
 package query
 
 import (
+	"context"
+	"io"
+
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/scanner"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
@@ -11,29 +15,27 @@ import (
 var _ query.Row = (*Row)(nil)
 
 type Row struct {
-	indexedScanner interface {
-		Scan(dst ...interface{}) error
-	}
-	namedScanner interface {
-		ScanNamed(dst ...scanner.NamedDestination) error
-	}
-	structScanner interface {
-		ScanStruct(dst interface{}, opts ...scanner.ScanStructOption) error
-	}
+	data scanner.Data
+}
+
+func (r *Row) Values() []value.Value {
+	return r.data.Values()
 }
 
 func NewRow(columns []*Ydb.Column, v *Ydb.Value) *Row {
-	data := scanner.Data(columns, v.GetItems())
-
-	return &Row{
-		indexedScanner: scanner.Indexed(data),
-		namedScanner:   scanner.Named(data),
-		structScanner:  scanner.Struct(data),
-	}
+	return newRow(scanner.NewData(columns, v.GetItems()))
 }
 
-func (r Row) Scan(dst ...interface{}) error {
-	err := r.indexedScanner.Scan(dst...)
+func newDecodedRow(columns []*Ydb.Column, values []value.Value) *Row {
+	return newRow(scanner.NewDecodedData(columns, values))
+}
+
+func newRow(data *scanner.Data) *Row {
+	return &Row{data: *data}
+}
+
+func (r *Row) Scan(dst ...any) error {
+	err := scanner.Indexed(&r.data).Scan(dst...)
 	if err != nil {
 		return xerrors.WithStackTrace(
 			xerrors.WithStackTrace(err),
@@ -44,8 +46,8 @@ func (r Row) Scan(dst ...interface{}) error {
 	return nil
 }
 
-func (r Row) ScanNamed(dst ...scanner.NamedDestination) error {
-	err := r.namedScanner.ScanNamed(dst...)
+func (r *Row) ScanNamed(dst ...scanner.NamedDestination) error {
+	err := scanner.Named(&r.data).ScanNamed(dst...)
 	if err != nil {
 		return xerrors.WithStackTrace(
 			xerrors.WithStackTrace(err),
@@ -56,8 +58,8 @@ func (r Row) ScanNamed(dst ...scanner.NamedDestination) error {
 	return nil
 }
 
-func (r Row) ScanStruct(dst interface{}, opts ...scanner.ScanStructOption) error {
-	err := r.structScanner.ScanStruct(dst, opts...)
+func (r *Row) ScanStruct(dst any, opts ...scanner.ScanStructOption) error {
+	err := scanner.Struct(&r.data).ScanStruct(dst, opts...)
 	if err != nil {
 		return xerrors.WithStackTrace(
 			xerrors.WithStackTrace(err),
@@ -66,4 +68,45 @@ func (r Row) ScanStruct(dst interface{}, opts ...scanner.ScanStructOption) error
 	}
 
 	return nil
+}
+
+func readRow(ctx context.Context, r *streamResult) (_ query.Row, finalErr error) {
+	defer func() {
+		_ = r.Close(ctx)
+	}()
+
+	rs, err := r.nextResultSet(ctx)
+	if err != nil {
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	row, err := rs.nextRow(ctx)
+	if err != nil {
+		if xerrors.Is(err, io.EOF) {
+			return nil, xerrors.WithStackTrace(ErrNoRows)
+		}
+
+		return nil, xerrors.WithStackTrace(err)
+	}
+	if _, ok := row.(*arrowRow); ok {
+		row = newDecodedRow(rs.columns, row.Values())
+	}
+
+	_, err = rs.nextRow(ctx)
+	if err == nil {
+		return nil, xerrors.WithStackTrace(ErrMoreThanOneRow)
+	}
+	if !xerrors.Is(err, io.EOF) {
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	_, err = r.NextResultSet(ctx)
+	if err == nil {
+		return nil, xerrors.WithStackTrace(ErrMoreThanOneResultSet)
+	}
+	if !xerrors.Is(err, io.EOF) {
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	return row, nil
 }

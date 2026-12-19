@@ -2,13 +2,24 @@ package topiclistenerinternal
 
 import (
 	"context"
-	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 )
 
 //go:generate mockgen -source event_handler.go -destination event_handler_mock_test.go --typed -package topiclistenerinternal -write_package_comment=false
+
+// batchCommit is the listener's view of a batch commit shared by its callers.
+type batchCommit interface {
+	Confirm()
+	Wait(ctx context.Context) error
+}
+
+// CommitHandler interface for PublicReadMessages commit operations
+type CommitHandler interface {
+	newCommitRequest(b *topicreadercommon.PublicBatch) batchCommit
+	flushCommits() error
+}
 
 type EventHandler interface {
 	// OnStartPartitionSessionRequest called when server send start partition session request method.
@@ -19,7 +30,8 @@ type EventHandler interface {
 	// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 	OnStartPartitionSessionRequest(ctx context.Context, event *PublicEventStartPartitionSession) error
 
-	// OnReadMessages called with batch of messages. Max count of messages limited by internal buffer size
+	// OnReadMessages called with batch of messages. Max count of messages limited by internal buffer size.
+	// The callback must return when ctx is canceled: shutdown and reconnect wait for it to finish.
 	//
 	// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 	OnReadMessages(ctx context.Context, event *PublicReadMessages) error
@@ -41,19 +53,18 @@ type EventHandler interface {
 type PublicReadMessages struct {
 	PartitionSession topicreadercommon.PublicPartitionSession
 	Batch            *topicreadercommon.PublicBatch
-	listener         *streamListener
-	committed        atomic.Bool
+	commitRequest    batchCommit
 }
 
 func NewPublicReadMessages(
 	session topicreadercommon.PublicPartitionSession,
 	batch *topicreadercommon.PublicBatch,
-	listener *streamListener,
+	commitHandler CommitHandler,
 ) *PublicReadMessages {
 	return &PublicReadMessages{
 		PartitionSession: session,
 		Batch:            batch,
-		listener:         listener,
+		commitRequest:    commitHandler.newCommitRequest(batch),
 	}
 }
 
@@ -62,11 +73,7 @@ func NewPublicReadMessages(
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func (e *PublicReadMessages) Confirm() {
-	if e.committed.Swap(true) {
-		return
-	}
-
-	_ = e.listener.sendCommit(e.Batch)
+	e.commitRequest.Confirm()
 }
 
 // ConfirmWithAck commit the batch and wait ack from the server. The method will be blocked until
@@ -74,7 +81,7 @@ func (e *PublicReadMessages) Confirm() {
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func (e *PublicReadMessages) ConfirmWithAck(ctx context.Context) error {
-	return e.listener.syncCommitter.Commit(ctx, topicreadercommon.GetCommitRange(e.Batch))
+	return e.commitRequest.Wait(ctx)
 }
 
 // PublicEventStartPartitionSession

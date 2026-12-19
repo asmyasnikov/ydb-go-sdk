@@ -9,14 +9,15 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/closer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 // Operation is the interface that holds an operation for retry.
@@ -75,6 +76,18 @@ type Client interface {
 	// Returns success only when all rows were successfully upserted. In case of an error some rows might
 	// be upserted and some might not.
 	BulkUpsert(ctx context.Context, table string, data BulkUpsertData, opts ...Option) error
+
+	DescribeTable(ctx context.Context, path string,
+		opts ...options.DescribeTableOption,
+	) (desc *options.Description, err error)
+
+	// DescribeExternalDataSource returns metadata for an external data source at the given path.
+	DescribeExternalDataSource(ctx context.Context, path string,
+	) (desc *options.ExternalDataSourceDescription, err error)
+
+	// DescribeExternalTable returns metadata for an external table at the given path.
+	DescribeExternalTable(ctx context.Context, path string,
+	) (desc *options.ExternalTableDescription, err error)
 
 	// ReadRows reads a batch of rows non-transactionally.
 	ReadRows(
@@ -177,7 +190,7 @@ type Session interface {
 }
 
 type (
-	TransactionSettings = tx.Options
+	TransactionSettings = tx.Settings
 	// Transaction control options
 	TxOption = tx.SettingsOption
 )
@@ -283,6 +296,10 @@ func WithSnapshotReadOnly() TxOption {
 	return tx.WithSnapshotReadOnly()
 }
 
+func WithSnapshotReadWrite() TxOption {
+	return tx.WithSnapshotReadWrite()
+}
+
 func WithStaleReadOnly() TxOption {
 	return tx.WithStaleReadOnly()
 }
@@ -348,6 +365,11 @@ func SnapshotReadOnlyTxControl() *TransactionControl {
 		BeginTx(WithSnapshotReadOnly()),
 		CommitTx(), // open transactions not supported for StaleReadOnly
 	)
+}
+
+// SnapshotReadWriteTxControl returns snapshot read-write transaction control
+func SnapshotReadWriteTxControl(opts ...TxControlOption) *TransactionControl {
+	return tx.SnapshotReadWriteTxControl(opts...)
 }
 
 // QueryParameters
@@ -426,8 +448,23 @@ func WithRetryOptions(retryOptions []retry.Option) retryOptionsOption {
 	return retryOptions
 }
 
-func WithIdempotent() retryOptionsOption {
-	return []retry.Option{retry.WithIdempotent(true)}
+// WithIdempotent makes retry call as idempotent
+//
+// No bool arg means that operation is idempotent
+// Implicit bool arg changes default idempotent flag
+// No more than one bool argument is allowed
+func WithIdempotent(bb ...bool) retryOptionsOption {
+	idempotent := true
+	switch len(bb) {
+	case 0:
+		// nop
+	case 1:
+		idempotent = bb[0]
+	default:
+		panic("only one bool arg allowed")
+	}
+
+	return []retry.Option{retry.WithIdempotent(idempotent)}
 }
 
 var _ Option = txSettingsOption{}
@@ -463,7 +500,7 @@ type traceOption struct {
 }
 
 func (opt traceOption) ApplyTableOption(opts *Options) {
-	opts.Trace = opts.Trace.Compose(opt.t)
+	opts.Trace = gtrace.Compose(opts.Trace, opt.t)
 }
 
 func WithTrace(t trace.Table) traceOption { //nolint:gocritic

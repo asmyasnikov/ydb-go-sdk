@@ -28,15 +28,14 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/log"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 //nolint:gocyclo
-func TestConnectionWithCompression(sourceTest *testing.T) {
-	t := xtest.MakeSyncedTest(sourceTest)
+func TestConnectionWithCompression(t *testing.T) {
 	const sumColumn = "sum"
 	var (
 		userAgent     = "connection user agent"

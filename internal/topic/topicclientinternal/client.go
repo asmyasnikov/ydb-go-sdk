@@ -3,8 +3,10 @@ package topicclientinternal
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Topic_V1"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
@@ -13,6 +15,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawydb"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topiclistenerinternal"
+	internalmultiwriter "github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmultiwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreaderinternal"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal"
@@ -232,6 +235,49 @@ func (c *Client) DescribeTopicConsumer(
 	return res, nil
 }
 
+// CommitOffset commits the processed offset for a partition.
+// Pass topicoptions.WithCommitOffsetReadSessionID (from reader.ReadSessionID()) to associate
+// the commit with the current read session and avoid interrupting it.
+// If not set, the server will interrupt the active read session for the partition.
+func (c *Client) CommitOffset(
+	ctx context.Context,
+	path string,
+	partitionID int64,
+	consumer string,
+	offset int64,
+	opts ...topicoptions.CommitOffsetOption,
+) error {
+	options := topicoptions.CommitOffsetOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
+	call := func(ctx context.Context) error {
+		err := c.rawClient.CommitOffset(
+			ctx, c.defaultOperationParams, path, partitionID, consumer, offset, options.ReadSessionID,
+		)
+		if options.ReadSessionID != "" && xerrors.IsOperationError(err, Ydb.StatusIds_SESSION_EXPIRED) {
+			return xerrors.WithStackTrace(xerrors.Unretryable(fmt.Errorf(
+				"%w: %w", topicreadercommon.ErrPublicCommitSessionToExpiredSession, err,
+			)))
+		}
+
+		return err
+	}
+
+	if c.cfg.AutoRetry() {
+		return retry.Retry(ctx, call,
+			retry.WithIdempotent(true),
+			retry.WithTrace(c.cfg.TraceRetry()),
+			retry.WithBudget(c.cfg.RetryBudget()),
+		)
+	}
+
+	return call(ctx)
+}
+
 // Drop topic
 func (c *Client) Drop(ctx context.Context, path string, opts ...topicoptions.DropOption) error {
 	req := rawtopic.DropTopicRequest{}
@@ -272,6 +318,7 @@ func (c *Client) StartListener(
 	cfg := topiclistenerinternal.NewStreamListenerConfig()
 
 	cfg.Consumer = consumer
+	cfg.Tracer = c.cfg.Trace // Set tracer from client config
 
 	cfg.Selectors = make([]*topicreadercommon.PublicReadSelector, len(readSelectors))
 	for i := range readSelectors {
@@ -322,16 +369,43 @@ func (c *Client) StartReader(
 	if err != nil {
 		return nil, err
 	}
-	trace.TopicOnReaderStart(internalReader.Tracer(), internalReader.ID(), consumer, err)
+
+	internalReader.TopicOnReaderStart(consumer, err)
 
 	return topicreader.NewReader(internalReader), nil
 }
 
 // StartWriter create new topic writer wrapper
 func (c *Client) StartWriter(topicPath string, opts ...topicoptions.WriterOption) (*topicwriter.Writer, error) {
-	cfg := c.createWriterConfig(topicPath, append(opts, topicwriterinternal.WithMaxGrpcMessageBytes(
-		c.cfg.MaxGrpcMessageSize,
-	)))
+	cfg := c.createWriterConfig(
+		topicPath, append(
+			opts,
+			topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize),
+		),
+	)
+
+	mwCfg, ok := cfg.MultiWriterConfig.(*internalmultiwriter.MultiWriterConfig)
+
+	// If WithMultiWriter was used, cfg.Extra will contain MultiWriter options and we construct
+	// a multi-writer instead of a single-writer.
+	if ok && mwCfg != nil {
+		cfg.MultiMode = true
+
+		internal, err := internalmultiwriter.NewMultiWriter(
+			func(ctx context.Context, path string) (topictypes.TopicDescription, error) {
+				return c.Describe(ctx, path)
+			},
+			&cfg,
+			mwCfg,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// internal multi-writer already implements the necessary interface for topicwriter.Writer.
+		return topicwriter.NewWriterWrapper(internal), nil
+	}
+
 	writer, err := topicwriterinternal.NewWriterReconnector(cfg)
 	if err != nil {
 		return nil, err
@@ -342,7 +416,7 @@ func (c *Client) StartWriter(topicPath string, opts ...topicoptions.WriterOption
 
 func (c *Client) StartTransactionalWriter(
 	transaction tx.Identifier,
-	topicpath string,
+	topicPath string,
 	opts ...topicoptions.WriterOption,
 ) (*topicwriter.TxWriter, error) {
 	internalTx, ok := transaction.(tx.Transaction)
@@ -350,7 +424,38 @@ func (c *Client) StartTransactionalWriter(
 		return nil, xerrors.WithStackTrace(errUnsupportedTransactionType)
 	}
 
-	cfg := c.createWriterConfig(topicpath, opts)
+	cfg := c.createWriterConfig(
+		topicPath, append(opts, topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize)),
+	)
+
+	mwCfg, ok := cfg.MultiWriterConfig.(*internalmultiwriter.MultiWriterConfig)
+
+	// If WithMultiWriter was used, cfg.Extra will contain MultiWriter options and we construct
+	// a multi-writer instead of a single-writer.
+	if ok && mwCfg != nil {
+		cfg.MultiMode = true
+
+		multiwriter, err := internalmultiwriter.NewMultiWriter(
+			func(ctx context.Context, path string) (topictypes.TopicDescription, error) {
+				return c.Describe(ctx, path)
+			},
+			&cfg,
+			mwCfg,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		multiWriterWithTx := internalmultiwriter.NewTopicMultiWriterTransaction(
+			multiwriter,
+			internalTx,
+			c.cfg.Trace,
+		)
+
+		// internal multi-writer already implements the necessary interface for topicwriter.Writer.
+		return topicwriter.NewTxWriterWrapper(multiWriterWithTx), nil
+	}
+
 	writer, err := topicwriterinternal.NewWriterReconnector(cfg)
 	if err != nil {
 		return nil, err
@@ -365,20 +470,15 @@ func (c *Client) createWriterConfig(
 	topicPath string,
 	opts []topicoptions.WriterOption,
 ) topicwriterinternal.WriterReconnectorConfig {
-	var connector topicwriterinternal.ConnectFunc = func(ctx context.Context, tracer *trace.Topic) (
-		topicwriterinternal.RawTopicWriterStream,
-		error,
-	) {
-		return c.rawClient.StreamWrite(ctx, tracer)
-	}
-
-	options := []topicoptions.WriterOption{
-		topicwriterinternal.WithConnectFunc(connector),
+	options := make([]topicwriterinternal.PublicWriterOption, 0, len(opts)+5)
+	options = append(
+		options,
+		topicwriterinternal.WithRawClient(&c.rawClient),
 		topicwriterinternal.WithTopic(topicPath),
 		topicwriterinternal.WithCommonConfig(c.cfg.Common),
 		topicwriterinternal.WithTrace(c.cfg.Trace),
 		topicwriterinternal.WithCredentials(c.cred),
-	}
+	)
 
 	options = append(options, opts...)
 

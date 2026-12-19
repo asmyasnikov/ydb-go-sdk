@@ -759,8 +759,17 @@ func WithAddColumnFamilies(cf ...ColumnFamily) AlterTableOption {
 	return columnFamilies(cf)
 }
 
+type alterColumnFamilies []ColumnFamily
+
+func (cf alterColumnFamilies) ApplyAlterTableOption(d *AlterTableDesc) {
+	d.AlterColumnFamilies = make([]*Ydb_Table.ColumnFamily, len(cf))
+	for i := range cf {
+		d.AlterColumnFamilies[i] = cf[i].toYDB()
+	}
+}
+
 func WithAlterColumnFamilies(cf ...ColumnFamily) AlterTableOption {
-	return columnFamilies(cf)
+	return alterColumnFamilies(cf)
 }
 
 func WithAlterReadReplicasSettings(rr ReadReplicasSettings) AlterTableOption {
@@ -975,6 +984,14 @@ func WithCollectStatsModeNone() ExecuteDataQueryOption {
 func WithCollectStatsModeBasic() ExecuteDataQueryOption {
 	return executeDataQueryOptionFunc(func(d *ExecuteDataQueryDesc) []grpc.CallOption {
 		d.CollectStats = Ydb_Table.QueryStatsCollection_STATS_COLLECTION_BASIC
+
+		return nil
+	})
+}
+
+func WithCollectStatsMode(mode Ydb_Table.QueryStatsCollection_Mode) ExecuteDataQueryOption {
+	return executeDataQueryOptionFunc(func(d *ExecuteDataQueryDesc) []grpc.CallOption {
+		d.CollectStats = mode
 
 		return nil
 	})

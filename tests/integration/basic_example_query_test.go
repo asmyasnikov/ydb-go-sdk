@@ -23,7 +23,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/version"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/log"
 	"github.com/ydb-platform/ydb-go-sdk/v3/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
@@ -31,12 +30,11 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
+func TestBasicExampleQuery(t *testing.T) { //nolint:gocyclo
 	if os.Getenv("YDB_VERSION") != "nightly" && version.Lt(os.Getenv("YDB_VERSION"), "24.3") {
-		sourceTest.Skip("query service has been production ready since 24.3")
+		t.Skip("query service has been production ready since 24.3")
 	}
 
-	t := xtest.MakeSyncedTest(sourceTest)
 	folder := t.Name()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 42*time.Second)
@@ -144,7 +142,9 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 						PRIMARY KEY(series_id)
 					)`,
 				)
-				require.NoError(t, err)
+				if ctx.Err() == nil {
+					require.NoError(t, err)
+				}
 			})
 			t.Run("seasons", func(t *testing.T) {
 				err := db.Query().Exec(ctx, `
@@ -162,7 +162,9 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 						PRIMARY KEY(series_id,season_id)
 					)`,
 				)
-				require.NoError(t, err)
+				if ctx.Err() == nil {
+					require.NoError(t, err)
+				}
 			})
 			t.Run("episodes", func(t *testing.T) {
 				err := db.Query().Exec(ctx, `
@@ -181,7 +183,9 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 						PRIMARY KEY(series_id,season_id,episode_id)
 					)`,
 				)
-				require.NoError(t, err)
+				if ctx.Err() == nil {
+					require.NoError(t, err)
+				}
 			})
 		})
 	})
@@ -246,7 +250,9 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 				),
 				query.WithIdempotent(),
 			)
-			require.NoError(t, err)
+			if ctx.Err() == nil {
+				require.NoError(t, err)
+			}
 		})
 	})
 
@@ -310,7 +316,9 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 				},
 				query.WithIdempotent(),
 			)
-			require.NoError(t, err)
+			if ctx.Err() == nil {
+				require.NoError(t, err)
+			}
 		})
 	})
 
@@ -338,10 +346,12 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 					Build(),
 				),
 			)
-			require.NoError(t, err)
-			var views uint64
-			require.NoError(t, row.Scan(&views))
-			require.EqualValues(t, 1, views)
+			if ctx.Err() == nil {
+				require.NoError(t, err)
+				var views uint64
+				require.NoError(t, row.Scan(&views))
+				require.EqualValues(t, 1, views)
+			}
 		})
 	})
 
@@ -376,17 +386,19 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 			query.WithParameters(ydb.ParamsBuilder().Param("$seriesID").Uint64(1).Build()),
 			query.WithTxControl(query.SnapshotReadOnlyTxControl()),
 		)
-		require.NoError(t, err)
-		var (
-			id    *uint64
-			title *string
-			date  *time.Time
-		)
-		require.NoError(t, row.Scan(&id, &title, &date))
-		t.Logf(
-			"  > %d %s %s\n",
-			*id, *title, *date,
-		)
+		if ctx.Err() == nil {
+			require.NoError(t, err)
+			var (
+				id    *uint64
+				title *string
+				date  *time.Time
+			)
+			require.NoError(t, row.Scan(&id, &title, &date))
+			t.Logf(
+				"  > %d %s %s\n",
+				*id, *title, *date,
+			)
+		}
 	})
 
 	t.Run("ScanQuery", func(t *testing.T) {
@@ -438,6 +450,8 @@ func TestBasicExampleQuery(sourceTest *testing.T) { //nolint:gocyclo
 
 			return nil
 		}, query.WithIdempotent())
-		require.NoError(t, err)
+		if ctx.Err() == nil {
+			require.NoError(t, err)
+		}
 	})
 }

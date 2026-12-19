@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,17 +17,69 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stats"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestProtobufResultSetAllocations(t *testing.T) {
+	ctx := t.Context()
+	r := &streamResult{lastPart: &Ydb_Query.ExecuteQueryResponsePart{ResultSet: &Ydb.ResultSet{}}}
+	allocs := testing.AllocsPerRun(100, func() {
+		r.resultSetIndex = -1
+		rs, err := r.nextResultSet(ctx)
+		if err != nil || rs.Index() != 0 {
+			t.Fatalf("nextResultSet() = %v, %v", rs, err)
+		}
+	})
+	if allocs > 4 {
+		t.Fatalf("protobuf result set allocated %.0f objects, want at most 4", allocs)
+	}
+}
+
+func TestCloseDrainsWhileNextRowReceives(t *testing.T) {
+	ctx := t.Context()
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var reads atomic.Int32
+	stream := &testExecuteQueryStream{ctx: ctx, recv: func() (*Ydb_Query.ExecuteQueryResponsePart, error) {
+		switch reads.Add(1) {
+		case 1:
+			return testSingleRowStreamPart(), nil
+		case 2, 3:
+			entered <- struct{}{}
+			<-release
+
+			return testSingleRowStreamPart(), nil
+		default:
+			return nil, io.EOF
+		}
+	}}
+	r, err := newResult(ctx, stream)
+	require.NoError(t, err)
+	rs, err := r.NextResultSet(ctx)
+	require.NoError(t, err)
+	_, err = rs.NextRow(ctx)
+	require.NoError(t, err)
+
+	finished := make(chan error, 2)
+	go func() {
+		_, err := rs.NextRow(ctx)
+		finished <- err
+	}()
+	<-entered
+	go func() { finished <- r.Close(ctx) }()
+	<-entered
+	close(release)
+	require.NoError(t, <-finished)
+	require.NoError(t, <-finished)
+}
+
 func TestResultNextResultSet(t *testing.T) {
 	t.Run("HappyWay", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(xtest.Context(t))
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status:         Ydb.StatusIds_SUCCESS,
 			ResultSetIndex: 0,
@@ -444,21 +497,20 @@ func TestResultNextResultSet(t *testing.T) {
 		}
 		{
 			t.Log("close result")
-			r.Close(context.Background())
+			r.Close(t.Context())
 		}
 		{
 			t.Log("nextResultSet")
-			rs, err := r.nextResultSet(context.Background())
+			rs, err := r.nextResultSet(t.Context())
 			require.ErrorIs(t, err, io.EOF)
 			require.Nil(t, rs)
-			require.Equal(t, -1, rs.Index())
 		}
 	})
 	t.Run("InterruptStream", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(xtest.Context(t))
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status:         Ydb.StatusIds_SUCCESS,
 			ResultSetIndex: 0,
@@ -518,6 +570,7 @@ func TestResultNextResultSet(t *testing.T) {
 				},
 			},
 		}, nil)
+		stream.EXPECT().Recv().Return(nil, xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_CANCELLED)))
 		r, err := newResult(ctx, stream, nil)
 		require.NoError(t, err)
 		defer r.Close(ctx)
@@ -538,31 +591,31 @@ func TestResultNextResultSet(t *testing.T) {
 				require.NoError(t, err)
 				require.EqualValues(t, 1, rs.rowIndex)
 			}
-			t.Log("explicit interrupt stream")
-			r.closeOnce()
 			{
 				t.Log("next (row=3)")
-				_, err := rs.nextRow(context.Background())
+				_, err := rs.nextRow(t.Context())
 				require.NoError(t, err)
 				require.EqualValues(t, 2, rs.rowIndex)
 			}
 			{
 				t.Log("next (row=4)")
-				_, err := rs.nextRow(context.Background())
-				require.ErrorIs(t, err, io.EOF)
+				_, err := rs.nextRow(t.Context())
+				require.Error(t, err)
+				require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_CANCELLED))
 			}
 		}
 		{
 			t.Log("nextResultSet")
-			_, err := r.nextResultSet(context.Background())
-			require.ErrorIs(t, err, io.EOF)
+			_, err := r.nextResultSet(t.Context())
+			require.Error(t, err)
+			require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_CANCELLED))
 		}
 	})
 	t.Run("WrongResultSetIndex", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(xtest.Context(t))
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status:         Ydb.StatusIds_SUCCESS,
 			ResultSetIndex: 0,
@@ -889,13 +942,34 @@ func TestResultNextResultSet(t *testing.T) {
 			require.ErrorIs(t, err, errWrongNextResultSetIndex)
 		}
 	})
+
+	t.Run("context canceling and closing issues", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		stream := newExecuteQueryStreamMock(ctrl)
+		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+			Status:    Ydb.StatusIds_SUCCESS,
+			ResultSet: &Ydb.ResultSet{},
+		}, nil).AnyTimes()
+
+		r, err := newResult(ctx, stream, withStreamResultTrace(&trace.Query{
+			OnResultNextPart: func(trace.QueryResultNextPartStartInfo) func(trace.QueryResultNextPartDoneInfo) {
+				cancel()
+
+				return func(trace.QueryResultNextPartDoneInfo) {}
+			},
+		}))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, r)
+	})
 }
 
 func TestExactlyOneRowFromResult(t *testing.T) {
-	ctx := xtest.Context(t)
+	ctx := t.Context()
 	t.Run("HappyWay", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -953,7 +1027,7 @@ func TestExactlyOneRowFromResult(t *testing.T) {
 	})
 	t.Run("MoreThanOneRow", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1009,12 +1083,12 @@ func TestExactlyOneRowFromResult(t *testing.T) {
 		require.NoError(t, err)
 
 		row, err := exactlyOneRowFromResult(ctx, r)
-		require.ErrorIs(t, err, errMoreThanOneRow)
+		require.ErrorIs(t, err, ErrMoreThanOneRow)
 		require.Nil(t, row)
 	})
 	t.Run("MoreThanOneRowErrorOnNextRow", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1066,7 +1140,7 @@ func TestExactlyOneRowFromResult(t *testing.T) {
 	})
 	t.Run("MoreThanOneResultSet", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1151,12 +1225,12 @@ func TestExactlyOneRowFromResult(t *testing.T) {
 		require.NoError(t, err)
 
 		row, err := exactlyOneResultSetFromResult(ctx, r)
-		require.ErrorIs(t, err, errMoreThanOneResultSet)
+		require.ErrorIs(t, err, ErrMoreThanOneResultSet)
 		require.Nil(t, row)
 	})
 	t.Run("MoreThanOneResultSetErrorOnNextResultSet", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1209,10 +1283,10 @@ func TestExactlyOneRowFromResult(t *testing.T) {
 }
 
 func TestExactlyOneResultSetFromResult(t *testing.T) {
-	ctx := xtest.Context(t)
+	ctx := t.Context()
 	t.Run("HappyWay", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1294,7 +1368,7 @@ func TestExactlyOneResultSetFromResult(t *testing.T) {
 	})
 	t.Run("MoreThanOneResultSet", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1379,12 +1453,12 @@ func TestExactlyOneResultSetFromResult(t *testing.T) {
 		require.NoError(t, err)
 
 		rs, err := exactlyOneResultSetFromResult(ctx, r)
-		require.ErrorIs(t, err, errMoreThanOneResultSet)
+		require.ErrorIs(t, err, ErrMoreThanOneResultSet)
 		require.Nil(t, rs)
 	})
 	t.Run("MoreThanOneResultSetErrorOnNextResultSet", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+		stream := newExecuteQueryStreamMock(ctrl)
 		stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 			TxMeta: &Ydb_Query.TransactionMeta{
@@ -1437,9 +1511,9 @@ func TestExactlyOneResultSetFromResult(t *testing.T) {
 }
 
 func TestCloseResultOnCloseClosableResultSet(t *testing.T) {
-	ctx := xtest.Context(t)
+	ctx := t.Context()
 	ctrl := gomock.NewController(t)
-	stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+	stream := newExecuteQueryStreamMock(ctrl)
 	stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 		Status: Ydb.StatusIds_SUCCESS,
 		TxMeta: &Ydb_Query.TransactionMeta{
@@ -1544,7 +1618,7 @@ func TestCloseResultOnCloseClosableResultSet(t *testing.T) {
 	}, nil)
 	stream.EXPECT().Recv().Return(nil, io.EOF)
 	var closed bool
-	r, err := newResult(ctx, stream, withTrace(&trace.Query{
+	r, err := newResult(ctx, stream, withStreamResultTrace(&trace.Query{
 		OnResultClose: func(info trace.QueryResultCloseStartInfo) func(info trace.QueryResultCloseDoneInfo) {
 			require.False(t, closed)
 			closed = true
@@ -1598,10 +1672,10 @@ func TestCloseResultOnCloseClosableResultSet(t *testing.T) {
 func TestResultStats(t *testing.T) {
 	t.Run("Stats", func(t *testing.T) {
 		t.Run("Never", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -1927,7 +2001,7 @@ func TestResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -1948,10 +2022,10 @@ func TestResultStats(t *testing.T) {
 			require.Nil(t, s)
 		})
 		t.Run("SeparatedLastPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -2288,7 +2362,7 @@ func TestResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -2314,10 +2388,10 @@ func TestResultStats(t *testing.T) {
 			require.Equal(t, time.Microsecond*300, s.ProcessCPUTime())
 		})
 		t.Run("WithLastPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -2650,7 +2724,7 @@ func TestResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -2676,10 +2750,10 @@ func TestResultStats(t *testing.T) {
 			require.Equal(t, time.Microsecond*300, s.ProcessCPUTime())
 		})
 		t.Run("EveryPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -2987,7 +3061,7 @@ func TestResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -3030,10 +3104,10 @@ func TestMaterializedResultStats(t *testing.T) {
 	}
 	t.Run("Stats", func(t *testing.T) {
 		t.Run("Never", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -3359,7 +3433,7 @@ func TestMaterializedResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -3380,10 +3454,10 @@ func TestMaterializedResultStats(t *testing.T) {
 			require.Nil(t, s)
 		})
 		t.Run("SeparatedLastPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -3720,7 +3794,7 @@ func TestMaterializedResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -3746,10 +3820,10 @@ func TestMaterializedResultStats(t *testing.T) {
 			require.Equal(t, time.Microsecond*300, s.ProcessCPUTime())
 		})
 		t.Run("WithLastPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -4082,7 +4156,7 @@ func TestMaterializedResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)
@@ -4108,10 +4182,10 @@ func TestMaterializedResultStats(t *testing.T) {
 			require.Equal(t, time.Microsecond*300, s.ProcessCPUTime())
 		})
 		t.Run("EveryPart", func(t *testing.T) {
-			ctx, cancel := context.WithCancel(xtest.Context(t))
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctrl := gomock.NewController(t)
-			stream := NewMockQueryService_ExecuteQueryClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
 			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status:         Ydb.StatusIds_SUCCESS,
 				ResultSetIndex: 0,
@@ -4419,7 +4493,7 @@ func TestMaterializedResultStats(t *testing.T) {
 			}, nil)
 			stream.EXPECT().Recv().Return(nil, io.EOF)
 			var s stats.QueryStats
-			result, err := newResult(ctx, stream, withStatsCallback(func(queryStats stats.QueryStats) {
+			result, err := newResult(ctx, stream, withStreamResultStatsCallback(func(queryStats stats.QueryStats) {
 				s = queryStats
 			}))
 			require.NoError(t, err)

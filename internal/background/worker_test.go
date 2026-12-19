@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
 func TestWorkerContext(t *testing.T) {
@@ -108,7 +108,7 @@ func TestWorkerConcurrentStartAndClose(t *testing.T) {
 
 		stopNewStarts := atomic.Bool{}
 		var wgStarters sync.WaitGroup
-		for i := 0; i < parallel; i++ {
+		for range parallel {
 			wgStarters.Add(1)
 			go func() {
 				defer wgStarters.Done()

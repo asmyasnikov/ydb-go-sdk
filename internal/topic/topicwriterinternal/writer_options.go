@@ -1,25 +1,34 @@
 package topicwriterinternal
 
 import (
+	"maps"
 	"time"
 
 	"github.com/jonboulle/clockwork"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type PublicWriterOption func(cfg *WriterReconnectorConfig)
 
-func WithAddEncoder(codec rawtopiccommon.Codec, encoderFunc PublicCreateEncoderFunc) PublicWriterOption {
+func WithAddEncoder(
+	codec rawtopiccommon.Codec,
+	encoderFunc topicwritercommon.PublicCreateEncoderFunc,
+) PublicWriterOption {
+	encoder := topicwritercommon.NewEncoder(encoderFunc)
+
 	return func(cfg *WriterReconnectorConfig) {
 		if cfg.AdditionalEncoders == nil {
-			cfg.AdditionalEncoders = map[rawtopiccommon.Codec]PublicCreateEncoderFunc{}
+			cfg.AdditionalEncoders = map[rawtopiccommon.Codec]*topicwritercommon.Encoder{}
 		}
-		cfg.AdditionalEncoders[codec] = encoderFunc
+		cfg.AdditionalEncoders[codec] = encoder
 	}
 }
 
@@ -57,6 +66,12 @@ func WithTokenUpdateInterval(interval time.Duration) PublicWriterOption {
 	}
 }
 
+func WithOnAckReceivedCallback(handler func(seqNo int64)) func(cfg *WriterReconnectorConfig) {
+	return func(cfg *WriterReconnectorConfig) {
+		cfg.OnAckReceivedCallback = handler
+	}
+}
+
 // WithCommonConfig
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
@@ -74,6 +89,14 @@ func WithCredentials(cred credentials.Credentials) PublicWriterOption {
 			cred = credentials.NewAnonymousCredentials()
 		}
 		cfg.cred = cred
+	}
+}
+
+// WithRawClient for internal usage only
+// no proxy to public interface
+func WithRawClient(rawClient *rawtopic.Client) PublicWriterOption {
+	return func(cfg *WriterReconnectorConfig) {
+		cfg.rawTopicClient = rawClient
 	}
 }
 
@@ -107,16 +130,38 @@ func WithMaxQueueLen(num int) PublicWriterOption {
 	}
 }
 
+// WithErrOnQueueFull controls WriterReconnector.Write when the internal message queue
+// is full. When enable is false (default), the call blocks until space is available
+// or ctx is cancelled. When enable is true, the call returns ErrPublicQueueIsFull
+// immediately without blocking.
+func WithErrOnQueueFull(enable bool) PublicWriterOption {
+	return func(cfg *WriterReconnectorConfig) {
+		cfg.ErrOnQueueFull = enable
+	}
+}
+
 func WithPartitioning(partitioning PublicFuturePartitioning) PublicWriterOption {
 	return func(cfg *WriterReconnectorConfig) {
-		cfg.defaultPartitioning = partitioning.ToRaw()
+		cfg.partitioning = partitioning.ToRaw()
+	}
+}
+
+// WithDirectWrite enables direct connection to the node hosting the target
+// partition. The partition may be pinned by the caller via WithPartitioning(
+// NewPartitioningWithPartitionID(...)) — in which case the first connect goes
+// direct — or discovered via a synchronous proxy probe before connect.
+// See the public option topicoptions.WithWriterDirectWrite for the full
+// behavior contract.
+func WithDirectWrite(enable bool) PublicWriterOption {
+	return func(cfg *WriterReconnectorConfig) {
+		cfg.directWriteEnabled = enable
 	}
 }
 
 func WithProducerID(producerID string) PublicWriterOption {
 	return func(cfg *WriterReconnectorConfig) {
 		cfg.producerID = producerID
-		oldPartitioningType := cfg.defaultPartitioning.Type
+		oldPartitioningType := cfg.partitioning.Type
 		if oldPartitioningType == rawtopicwriter.PartitioningUndefined ||
 			oldPartitioningType == rawtopicwriter.PartitioningMessageGroupID {
 			WithPartitioning(NewPartitioningWithMessageGroupID(producerID))(cfg)
@@ -130,9 +175,7 @@ func WithSessionMeta(meta map[string]string) PublicWriterOption {
 			cfg.writerMeta = nil
 		} else {
 			cfg.writerMeta = make(map[string]string, len(meta))
-			for k, v := range meta {
-				cfg.writerMeta[k] = v
-			}
+			maps.Copy(cfg.writerMeta, meta)
 		}
 	}
 }
@@ -151,7 +194,7 @@ func WithWaitAckOnWrite(val bool) PublicWriterOption {
 
 func WithTrace(tracer *trace.Topic) PublicWriterOption {
 	return func(cfg *WriterReconnectorConfig) {
-		cfg.Tracer = cfg.Tracer.Compose(tracer)
+		cfg.Tracer = gtrace.Compose(cfg.Tracer, tracer)
 	}
 }
 

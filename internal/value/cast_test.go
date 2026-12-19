@@ -2,16 +2,18 @@ package value
 
 import (
 	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
-func ptr[T any]() interface{} {
+func ptr[T any]() any {
 	var zeroValue T
 
 	return &zeroValue
@@ -21,9 +23,31 @@ func value2ptr[T any](v T) *T {
 	return &v
 }
 
-func unwrapPtr(v interface{}) interface{} {
+func unwrapPtr(v any) any {
 	return reflect.ValueOf(v).Elem().Interface()
 }
+
+type jsonUnmarshaller struct {
+	bytes []byte
+}
+
+func (json *jsonUnmarshaller) UnmarshalJSON(bytes []byte) error {
+	json.bytes = bytes
+
+	return nil
+}
+
+var _ json.Unmarshaler = &jsonUnmarshaller{}
+
+type jsonUnmarshallerBroken struct {
+	bytes []byte
+}
+
+func (json *jsonUnmarshallerBroken) UnmarshalJSON(_ []byte) error {
+	return errors.New("unmarshal error")
+}
+
+var _ json.Unmarshaler = &jsonUnmarshallerBroken{}
 
 func loadLocation(t *testing.T, name string) *time.Location {
 	loc, err := time.LoadLocation(name)
@@ -36,14 +60,14 @@ func TestCastTo(t *testing.T) {
 	testsCases := []struct {
 		name  string
 		value Value
-		dst   interface{}
-		exp   interface{}
+		dst   any
+		exp   any
 		err   error
 	}{
 		{
 			name:  xtest.CurrentFileLine(),
 			value: TextValue("test"),
-			dst:   (interface{})(nil),
+			dst:   any(nil),
 			err:   errNilDestination,
 		},
 
@@ -138,6 +162,143 @@ func TestCastTo(t *testing.T) {
 			err:   ErrCannotCast,
 		},
 
+		// JSONValue
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test": "text"}"`),
+			dst:   ptr[string](),
+			exp:   `{"test": "text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test":"text"}"`),
+			dst:   ptr[Value](),
+			exp:   JSONValue(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValue(`{"test": "text"}"`)),
+			dst:   ptr[*[]byte](),
+			exp:   value2ptr([]byte(`{"test": "text"}"`)),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test":"text"}"`),
+			dst:   ptr[[]byte](),
+			exp:   []byte(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test": "text"}"`),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test": "text"}"`),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValue(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValue(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValue(`{"test": "text"}"`),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValue(`{"test": "text"}"`)),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+
+		// JSONValueFromBytes
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[string](),
+			exp:   `{"test": "text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test":"text"}"`)),
+			dst:   ptr[Value](),
+			exp:   JSONValue(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[*[]byte](),
+			exp:   value2ptr([]byte(`{"test": "text"}"`)),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test":"text"}"`)),
+			dst:   ptr[[]byte](),
+			exp:   []byte(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+
+		// JSONDocumentValue
 		{
 			name:  xtest.CurrentFileLine(),
 			value: JSONDocumentValue(`{"test": "text"}"`),
@@ -165,6 +326,112 @@ func TestCastTo(t *testing.T) {
 			dst:   ptr[[]byte](),
 			exp:   []byte(`{"test":"text"}"`),
 			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValue(`{"test": "text"}"`),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValue(`{"test": "text"}"`),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValue(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValue(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValue(`{"test": "text"}"`),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValue(`{"test": "text"}"`)),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+
+		// JSONDocumentValueFromBytes
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[string](),
+			exp:   `{"test": "text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test":"text"}"`)),
+			dst:   ptr[Value](),
+			exp:   JSONDocumentValue(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[*[]byte](),
+			exp:   value2ptr([]byte(`{"test": "text"}"`)),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test":"text"}"`)),
+			dst:   ptr[[]byte](),
+			exp:   []byte(`{"test":"text"}"`),
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[jsonUnmarshaller](),
+			exp:   jsonUnmarshaller{[]byte(`{"test": "text"}"`)},
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[jsonUnmarshallerBroken](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`)),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`))),
+			dst:   ptr[int](),
+			err:   ErrCannotCast,
 		},
 
 		{
@@ -445,7 +712,7 @@ func TestCastToDriverValue(t *testing.T) {
 	testsCases := []struct {
 		name  string
 		value Value
-		exp   interface{}
+		exp   any
 		err   error
 	}{
 		{
@@ -549,6 +816,31 @@ func TestCastToDriverValue(t *testing.T) {
 		{
 			name:  xtest.CurrentFileLine(),
 			value: JSONDocumentValue(`{"test":"text"}"`),
+			exp:   `{"test":"text"}"`,
+			err:   nil,
+		},
+
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`)),
+			exp:   `{"test": "text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test":"text"}"`)),
+			exp:   `{"test":"text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: OptionalValue(JSONDocumentValueFromBytes([]byte(`{"test": "text"}"`))),
+			exp:   `{"test": "text"}"`,
+			err:   nil,
+		},
+		{
+			name:  xtest.CurrentFileLine(),
+			value: JSONDocumentValueFromBytes([]byte(`{"test":"text"}"`)),
 			exp:   `{"test":"text"}"`,
 			err:   nil,
 		},

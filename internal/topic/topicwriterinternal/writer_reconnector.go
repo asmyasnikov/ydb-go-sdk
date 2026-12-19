@@ -18,10 +18,13 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
@@ -30,15 +33,24 @@ import (
 )
 
 var (
-	errConnTimeout                                 = xerrors.Wrap(errors.New("ydb: connection timeout"))
-	errStopWriterReconnector                       = xerrors.Wrap(errors.New("ydb: stop writer reconnector"))
-	errNonZeroSeqNo                                = xerrors.Wrap(errors.New("ydb: non zero seqno for auto set seqno mode"))                         //nolint:lll
-	errNonZeroCreatedAt                            = xerrors.Wrap(errors.New("ydb: non zero Message.CreatedAt and set auto fill created at option")) //nolint:lll
-	errNoAllowedCodecs                             = xerrors.Wrap(errors.New("ydb: no allowed codecs for write to topic"))
-	errLargeMessage                                = xerrors.Wrap(errors.New("ydb: message uncompressed size more, then limit"))                                                                                                                                                                                             //nolint:lll
-	PublicErrQueueIsFull                           = xerrors.Wrap(errors.New("ydb: queue is full"))                                                                                                                                                                                                                          // Deprecated.
-	PublicErrMessagesPutToInternalQueueBeforeError = xerrors.Wrap(errors.New("ydb: the messages was put to internal buffer before the error happened. It mean about the messages can be delivered to the server"))                                                                                                           //nolint:lll
+	errConnTimeout = xerrors.Retryable(
+		errors.New("ydb: connection timeout"),
+		xerrors.WithName("TopicWriterConnectionTimeout"),
+	)
+	errStopWriterReconnector = xerrors.Wrap(errors.New("ydb: stop writer reconnector"))
+	ErrNonZeroSeqNo          = xerrors.Wrap(errors.New("ydb: non zero seqno for auto set seqno mode"))
+	errNoAllowedCodecs       = xerrors.Wrap(errors.New("ydb: no allowed codecs for write to topic"))
+	errLargeMessage          = xerrors.Wrap(errors.New("ydb: message uncompressed size more, then limit"))
+	ErrPublicQueueIsFull     = xerrors.Wrap(
+		errors.New("ydb: queue is full"),
+	)
+	// ErrPublicWriterClosed is returned by Writer.Write when the writer has been closed
+	// due to a terminal error or explicit Close call. Use errors.Is to check for this error
+	// and recreate the writer if needed.
+	ErrPublicWriterClosed                          = xerrors.Wrap(errors.New("ydb: writer is closed"))
+	ErrPublicMessagesPutToInternalQueueBeforeError = xerrors.Wrap(errors.New("ydb: the messages was put to internal buffer before the error happened. It mean about the messages can be delivered to the server"))                                                                                                           //nolint:lll
 	errDiffetentTransactions                       = xerrors.Wrap(errors.New("ydb: internal writer has messages from different trasactions. It is internal logic error, write issue please: https://github.com/ydb-platform/ydb-go-sdk/issues/new?assignees=&labels=bug&projects=&template=01_BUG_REPORT.md&title=bug%3A+")) //nolint:lll
+	errWritingByKeyNotSupported                    = xerrors.Wrap(errors.New("ydb: writing by key is not supported for single writer, use WithWriterPartitionByKey or WithPartitionByPartitionID options"))                                                                                                                  //nolint:lll
 
 	// errProducerIDNotEqualMessageGroupID is temporary
 	// WithMessageGroupID is optional parameter because it allowed to be skipped by protocol.
@@ -46,6 +58,12 @@ var (
 	// It is fast check for return error at writer create context instead of stream initialization
 	// The error will remove in the future, when skip message group id will be allowed by server.
 	errProducerIDNotEqualMessageGroupID = xerrors.Wrap(errors.New("ydb: producer id not equal to message group id, use option WithMessageGroupID(producerID) for create writer")) //nolint:lll
+	errDirectWritePartitionNotFound     = xerrors.Wrap(
+		errors.New("ydb: direct write: target partition not found in topic description"),
+	)
+	errDirectWriteRequiresPartitionOrProducer = xerrors.Wrap(
+		errors.New("ydb: direct write: requires WithWriterPartitionID or WithProducerID"),
+	)
 )
 
 type WriterReconnectorConfig struct {
@@ -54,24 +72,83 @@ type WriterReconnectorConfig struct {
 	MaxMessageSize               int
 	MaxQueueLen                  int
 	Common                       config.Common
-	AdditionalEncoders           map[rawtopiccommon.Codec]PublicCreateEncoderFunc
+	AdditionalEncoders           map[rawtopiccommon.Codec]*topicwritercommon.Encoder
 	Connect                      ConnectFunc
 	WaitServerAck                bool
 	AutoSetSeqNo                 bool
 	AutoSetCreatedTime           bool
 	OnWriterInitResponseCallback PublicOnWriterInitResponseCallback
-	RetrySettings                topic.RetrySettings
+	OnAckReceivedCallback        func(seqNo int64)
+	MultiMode                    bool
+
+	// ErrOnQueueFull controls Write behavior when the internal message queue is full.
+	// false (default): Write blocks until queue space becomes available or ctx is cancelled.
+	// true: Write returns ErrPublicQueueIsFull immediately without blocking,
+	// allowing callers to implement back-pressure and avoid unbounded memory growth.
+	ErrOnQueueFull bool
+
+	MultiWriterConfig any
+	RetrySettings     topic.RetrySettings
+
+	directWriteEnabled bool
 
 	connectTimeout time.Duration
 }
 
 func (cfg *WriterReconnectorConfig) validate() error {
-	if cfg.defaultPartitioning.Type == rawtopicwriter.PartitioningMessageGroupID &&
-		cfg.producerID != cfg.defaultPartitioning.MessageGroupID {
+	if cfg.partitioning.Type == rawtopicwriter.PartitioningMessageGroupID &&
+		cfg.producerID != cfg.partitioning.MessageGroupID {
 		return xerrors.WithStackTrace(errProducerIDNotEqualMessageGroupID)
 	}
 
-	return nil
+	return cfg.validateDirectWrite()
+}
+
+func (cfg *WriterReconnectorConfig) validateDirectWrite() error {
+	if !cfg.directWriteEnabled ||
+		cfg.partitioning.Type == rawtopicwriter.PartitioningPartitionID ||
+		cfg.producerID != "" {
+		return nil
+	}
+
+	return xerrors.WithStackTrace(errDirectWriteRequiresPartitionOrProducer)
+}
+
+// probeWriterPartition opens a short-lived proxy StreamWrite session, sends InitRequest,
+// reads InitResponse, and returns the assigned partition ID.
+func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (int64, error) {
+	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = stream.CloseSend()
+	}()
+
+	req := rawtopicwriter.InitRequest{
+		Path:             cfg.topic,
+		ProducerID:       cfg.producerID,
+		WriteSessionMeta: cfg.writerMeta,
+		Partitioning:     cfg.partitioning,
+	}
+	if err = stream.Send(&req); err != nil {
+		return 0, err
+	}
+
+	recvMessage, err := stream.Recv()
+	if err != nil {
+		return 0, err
+	}
+
+	result, ok := recvMessage.(*rawtopicwriter.InitResult)
+	if !ok {
+		return 0, xerrors.WithStackTrace(fmt.Errorf(
+			"ydb: direct write: probe init response has unexpected type: %T",
+			recvMessage,
+		))
+	}
+
+	return result.PartitionID, nil
 }
 
 func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnectorConfig {
@@ -86,8 +163,8 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 		},
 		AutoSetSeqNo:       true,
 		AutoSetCreatedTime: true,
-		MaxMessageSize:     50 * 1024 * 1024, //nolint:gomnd
-		MaxQueueLen:        1000,             //nolint:gomnd
+		MaxMessageSize:     50 * 1024 * 1024, //nolint:mnd
+		MaxQueueLen:        1000,             //nolint:mnd
 		RetrySettings: topic.RetrySettings{
 			StartTimeout: topic.DefaultStartTimeout,
 		},
@@ -100,16 +177,31 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 		f(&cfg)
 	}
 
+	if cfg.LogContext == nil {
+		cfg.LogContext = context.Background()
+	}
+
 	if cfg.connectTimeout == 0 {
 		cfg.connectTimeout = cfg.Common.OperationTimeout()
 	}
 
 	if cfg.connectTimeout == 0 {
-		cfg.connectTimeout = value.InfiniteDuration
+		cfg.connectTimeout = time.Minute
 	}
 
 	if cfg.producerID == "" {
 		WithProducerID(uuid.NewString())(&cfg)
+	}
+
+	if cfg.Connect == nil {
+		var connector ConnectFunc = func(ctx context.Context, tracer *trace.Topic) (
+			RawTopicWriterStream,
+			error,
+		) {
+			return cfg.rawTopicClient.StreamWrite(xcontext.MergeContexts(ctx, cfg.LogContext), tracer)
+		}
+
+		cfg.Connect = connector
 	}
 
 	return cfg
@@ -124,7 +216,7 @@ type WriterReconnector struct {
 	semaphore                      *xsync.SoftWeightedSemaphore
 	firstInitResponseProcessedChan empty.Chan
 	lastSeqNo                      int64
-	encodersMap                    *MultiEncoder
+	encodersMap                    *topicwritercommon.MultiEncoder
 	initDoneCh                     empty.Chan
 	initInfo                       InitialInfo
 	m                              xsync.RWMutex
@@ -156,15 +248,16 @@ func newWriterReconnectorStopped(
 		queue:                          newMessageQueue(),
 		lastSeqNo:                      -1,
 		firstInitResponseProcessedChan: make(empty.Chan),
-		encodersMap:                    NewMultiEncoder(),
+		encodersMap:                    topicwritercommon.NewMultiEncoder(),
 		writerInstanceID:               writerInstanceID.String(),
 		retrySettings:                  cfg.RetrySettings,
 	}
 
 	res.queue.OnAckReceived = res.onAckReceived
+	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
 
-	for codec, creator := range cfg.AdditionalEncoders {
-		res.encodersMap.AddEncoder(codec, creator)
+	for codec, encoder := range cfg.AdditionalEncoders {
+		res.encodersMap.AddSharedEncoder(codec, encoder)
 	}
 
 	res.sessionID = "not-connected-" + writerInstanceID.String()
@@ -174,31 +267,26 @@ func newWriterReconnectorStopped(
 	return res
 }
 
-func (w *WriterReconnector) fillFields(messages []messageWithDataContent) error {
-	var now time.Time
-
+func (w *WriterReconnector) fillFields(messages []messageWithDataContent, preserveAssignedFields bool) error {
 	for i := range messages {
 		msg := &messages[i]
 
 		// SetSeqNo
 		if w.cfg.AutoSetSeqNo {
 			if msg.SeqNo != 0 {
-				return xerrors.WithStackTrace(errNonZeroSeqNo)
-			}
-			w.lastSeqNo++
-			msg.SeqNo = w.lastSeqNo
-		}
-
-		// Set created time
-		if w.cfg.AutoSetCreatedTime {
-			if msg.CreatedAt.IsZero() {
-				if now.IsZero() {
-					now = w.cfg.clock.Now()
+				if !preserveAssignedFields {
+					return xerrors.WithStackTrace(ErrNonZeroSeqNo)
 				}
-				msg.CreatedAt = now
 			} else {
-				return xerrors.WithStackTrace(errNonZeroCreatedAt)
+				w.lastSeqNo++
+				msg.SeqNo = w.lastSeqNo
 			}
+		}
+	}
+
+	if w.cfg.AutoSetCreatedTime {
+		if err := topicwritercommon.FillCreatedAt(messages, w.cfg.Now(), preserveAssignedFields); err != nil {
+			return err
 		}
 	}
 
@@ -211,46 +299,109 @@ func (w *WriterReconnector) start() {
 }
 
 func (w *WriterReconnector) Write(ctx context.Context, messages []PublicMessage) (resErr error) {
+	if err := w.validateWriteMessages(messages); err != nil {
+		return err
+	}
+
+	return w.writePrepared(ctx, len(messages), func() ([]topicwritercommon.MessageWithDataContent, error) {
+		return w.createMessagesWithContent(messages)
+	}, false)
+}
+
+func (w *WriterReconnector) WriteInternal(
+	ctx context.Context,
+	messages []topicwritercommon.MessageWithDataContent,
+) (resErr error) {
+	return w.writePrepared(ctx, len(messages), func() ([]topicwritercommon.MessageWithDataContent, error) {
+		return messages, nil
+	}, true)
+}
+
+func (w *WriterReconnector) validateWriteMessages(messages []PublicMessage) error {
+	for i := range messages {
+		if !w.cfg.MultiMode && (messages[i].Key != "" || messages[i].PartitionID != 0) {
+			return xerrors.WithStackTrace(errWritingByKeyNotSupported)
+		}
+	}
+
+	return nil
+}
+
+// acquireQueueSpaceForWrite reserves capacity in the internal message queue for weight messages.
+// On success the caller must release the same weight with w.semaphore.Release (typically in defer).
+func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weight int64) error {
+	if w.cfg.ErrOnQueueFull {
+		// Non-blocking path: fail fast with ErrPublicQueueIsFull when the queue has no room.
+		// This lets callers avoid unbounded memory growth and implement their own back-pressure.
+		if !w.semaphore.TryAcquire(weight) {
+			return xerrors.WithStackTrace(ErrPublicQueueIsFull)
+		}
+
+		return nil
+	}
+
+	if err := w.semaphore.Acquire(ctx, weight); err != nil {
+		return xerrors.WithStackTrace(
+			fmt.Errorf("ydb: timeout waiting for queue space to become available: %w", err),
+		)
+	}
+
+	return nil
+}
+
+func (w *WriterReconnector) writePrepared(
+	ctx context.Context,
+	messageCount int,
+	prepareMessages func() ([]topicwritercommon.MessageWithDataContent, error),
+	preserveAssignedFields bool,
+) (resErr error) {
 	if err := w.background.CloseReason(); err != nil {
-		return xerrors.WithStackTrace(fmt.Errorf("ydb: writer is closed: %w", err))
+		return xerrors.WithStackTrace(fmt.Errorf("%w: %w", ErrPublicWriterClosed, err))
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if len(messages) == 0 {
+	if messageCount == 0 {
 		return nil
 	}
 
-	semaphoreWeight := int64(len(messages))
-	if err := w.semaphore.Acquire(ctx, semaphoreWeight); err != nil {
-		return xerrors.WithStackTrace(
-			fmt.Errorf("ydb: timeout waiting for queue space to become available: %w", err),
-		)
+	semaphoreWeight := int64(messageCount)
+	if err := w.acquireQueueSpaceForWrite(ctx, semaphoreWeight); err != nil {
+		return err
 	}
 	defer func() {
 		w.semaphore.Release(semaphoreWeight)
 	}()
 
-	messagesSlice, err := w.createMessagesWithContent(messages)
+	if err := w.waitFirstInitResponse(ctx); err != nil {
+		return err
+	}
+
+	messages, err := prepareMessages()
 	if err != nil {
 		return err
 	}
 
-	if err = w.checkMessages(messagesSlice); err != nil {
+	return w.writeCommon(ctx, messages, &semaphoreWeight, preserveAssignedFields)
+}
+
+func (w *WriterReconnector) writeCommon(
+	ctx context.Context,
+	messages []topicwritercommon.MessageWithDataContent,
+	semaphoreWeight *int64,
+	preserveAssignedFields bool,
+) (resErr error) {
+	if err := w.checkMessages(messages); err != nil {
 		return err
 	}
 
-	if err = w.waitFirstInitResponse(ctx); err != nil {
-		return err
-	}
-
-	waiter, err := w.addMessageToInternalQueueWithLock(messagesSlice, &semaphoreWeight)
+	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if resErr != nil {
-			resErr = xerrors.Join(resErr, PublicErrMessagesPutToInternalQueueBeforeError)
+			resErr = xerrors.Join(resErr, ErrPublicMessagesPutToInternalQueueBeforeError)
 		}
 	}()
 
@@ -264,6 +415,7 @@ func (w *WriterReconnector) Write(ctx context.Context, messages []PublicMessage)
 func (w *WriterReconnector) addMessageToInternalQueueWithLock(
 	messagesSlice []messageWithDataContent,
 	semaphoreWeight *int64,
+	preserveAssignedFields bool,
 ) (MessageQueueAckWaiter, error) {
 	var (
 		waiter MessageQueueAckWaiter
@@ -271,7 +423,7 @@ func (w *WriterReconnector) addMessageToInternalQueueWithLock(
 	)
 	w.m.WithLock(func() {
 		// need set numbers and add to queue atomically
-		err = w.fillFields(messagesSlice)
+		err = w.fillFields(messagesSlice, preserveAssignedFields)
 		if err != nil {
 			return
 		}
@@ -312,8 +464,10 @@ func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) 
 	w.m.WithRLock(func() {
 		sessionID = w.sessionID
 	})
-	onCompressDone := trace.TopicOnWriterCompressMessages(
+	logCtx := w.cfg.LogContext
+	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		w.cfg.Tracer,
+		&logCtx,
 		w.writerInstanceID,
 		sessionID,
 		w.cfg.forceCodec.ToInt32(),
@@ -326,8 +480,18 @@ func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) 
 	if targetCodec == rawtopiccommon.CodecUNSPECIFIED {
 		targetCodec = rawtopiccommon.CodecRaw
 	}
-	err := cacheMessages(res, targetCodec, w.cfg.compressorCount)
-	onCompressDone(err)
+	err := topicwritercommon.CacheMessages(res, targetCodec, w.cfg.compressorCount)
+
+	traceErr := err
+	var uncompressedSize, compressedSize int
+	if traceErr == nil && w.cfg.Tracer.OnWriterCompressMessages != nil {
+		compressedSize, traceErr = topicwritercommon.CompressedContentSize(res, targetCodec)
+		if traceErr == nil {
+			uncompressedSize = topicwritercommon.UncompressedContentSize(res)
+		}
+	}
+	onCompressDone(traceErr, uncompressedSize, compressedSize)
+
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +507,7 @@ func (w *WriterReconnector) Close(ctx context.Context) error {
 	reason := xerrors.WithStackTrace(errStopWriterReconnector)
 	w.queue.StopAddNewMessages(reason)
 
-	flushErr := w.Flush(ctx) //nolint:ifshort,nolintlint
+	flushErr := w.Flush(ctx)
 	closeErr := w.close(ctx, reason)
 
 	if flushErr != nil {
@@ -354,9 +518,9 @@ func (w *WriterReconnector) Close(ctx context.Context) error {
 }
 
 func (w *WriterReconnector) close(ctx context.Context, reason error) (resErr error) {
-	onDone := trace.TopicOnWriterClose(w.cfg.Tracer, w.writerInstanceID, reason)
 	defer func() {
-		onDone(resErr)
+		logCtx := w.cfg.LogContext
+		gtrace.TopicOnWriterClose(w.cfg.Tracer, &logCtx, w.writerInstanceID, reason)
 	}()
 
 	// stop background work and single stream writer
@@ -375,10 +539,8 @@ func (w *WriterReconnector) close(ctx context.Context, reason error) (resErr err
 
 func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 	attempt := 0
-
 	createStreamContext := func() (context.Context, context.CancelFunc) {
-		// need suppress parent context cancelation for flush buffer while close writer
-		return xcontext.WithCancel(xcontext.ValueOnly(ctx))
+		return xcontext.WithCancel(ctx)
 	}
 
 	//nolint:ineffassign,staticcheck,wastedassign
@@ -389,6 +551,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 	var reconnectReason error
 	var prevAttemptTime time.Time
 	var startOfRetries time.Time
+	connectionEstablished := false
 
 	for {
 		if ctx.Err() != nil {
@@ -399,7 +562,8 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 		streamCtx, streamCtxCancel = createStreamContext()
 
 		now := time.Now()
-		if startOfRetries.IsZero() || topic.CheckResetReconnectionCounters(prevAttemptTime, now, w.cfg.connectTimeout) {
+		if startOfRetries.IsZero() || (connectionEstablished &&
+			topic.CheckResetReconnectionCounters(prevAttemptTime, now, w.cfg.connectTimeout)) {
 			attempt = 0
 			startOfRetries = w.cfg.clock.Now()
 		} else {
@@ -413,15 +577,18 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			}
 		}
 
-		onWriterStarted := trace.TopicOnWriterReconnect(
+		logCtx := w.cfg.LogContext
+		onWriterStarted := gtrace.TopicOnWriterReconnect(
 			w.cfg.Tracer,
+			&logCtx,
 			w.writerInstanceID,
 			w.cfg.topic,
 			w.cfg.producerID,
 			attempt,
 		)
 
-		writer, err := w.startWriteStream(ctx, streamCtx)
+		writer, err := w.startWriteStream(streamCtx)
+		connectionEstablished = err == nil
 		w.onWriterChange(writer)
 		onStreamError := onWriterStarted(err)
 		if err == nil {
@@ -466,18 +633,100 @@ func (w *WriterReconnector) handleReconnectRetry(
 	return false
 }
 
-func (w *WriterReconnector) startWriteStream(ctx, streamCtx context.Context) (
-	writer *SingleStreamWriter,
-	err error,
-) {
-	stream, err := w.connectWithTimeout(streamCtx)
+// lookupPartitionLocation looks up which node currently hosts the given partition.
+func (w *WriterReconnector) lookupPartitionLocation(
+	ctx context.Context,
+	partitionID int64,
+) (rawtopic.PartitionLocation, error) {
+	res, err := w.cfg.rawTopicClient.DescribeTopic(ctx, rawtopic.DescribeTopicRequest{
+		Path:            w.cfg.topic,
+		IncludeLocation: true,
+	})
+	if err != nil {
+		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(
+			fmt.Errorf("ydb: direct write: describe topic failed: %w", err),
+		)
+	}
+
+	location, ok := res.LocationOf(partitionID)
+	if !ok {
+		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(fmt.Errorf(
+			"%w: topic=%q partition_id=%d",
+			errDirectWritePartitionNotFound, w.cfg.topic, partitionID,
+		))
+	}
+
+	return location, nil
+}
+
+func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (int64, error) {
+	if partitionID, ok := w.cfg.PartitionID(); ok &&
+		w.cfg.partitioning.Type == rawtopicwriter.PartitioningPartitionID {
+		return partitionID, nil
+	}
+
+	return w.cfg.probeWriterPartition(xcontext.MergeContexts(ctx, w.cfg.LogContext))
+}
+
+func (w *WriterReconnector) startWriteStream(ctx context.Context) (writer *SingleStreamWriter, err error) {
+	// connectCtx with timeout applies only to the connection phase,
+	// allowing the main stream context to remain active after exiting this method
+	connectCtx, stopConnectCtx := xcontext.WithStoppableTimeoutCause(ctx, w.cfg.connectTimeout, errConnTimeout)
+	defer func() {
+		// If the context was cancelled during connection (the stream was cancelled),
+		// we should return a timeout error
+		if !stopConnectCtx() && err == nil {
+			err = context.Cause(connectCtx)
+		}
+	}()
+
+	singleStreamConfig := w.cfg.WritersCommonConfig
+	if w.cfg.directWriteEnabled {
+		partitionID, err := w.resolveDirectWritePartition(connectCtx)
+		if err != nil {
+			return nil, err
+		}
+
+		location, err := w.lookupPartitionLocation(connectCtx, partitionID)
+		if err != nil {
+			return nil, err
+		}
+
+		connectCtx = endpoint.WithNodeID(
+			connectCtx,
+			location.NodeIDUint32(),
+			endpoint.WithFallback(false),
+		)
+
+		singleStreamConfig.partitioning = rawtopicwriter.NewPartitioningPartitionWithGeneration(
+			partitionID,
+			location.Generation,
+		)
+	}
+
+	stream, err := w.connectWithTimeout(connectCtx)
 	if err != nil {
 		return nil, err
 	}
 
 	w.queue.ResetSentProgress()
 
-	return NewSingleStreamWriter(ctx, w.createWriterStreamConfig(stream))
+	var ep trace.EndpointInfo
+	if stream != nil {
+		ep = stream.Endpoint() // endpoint.Endpoint implements trace.EndpointInfo
+	}
+
+	streamCfg := newSingleStreamWriterConfig(
+		singleStreamConfig,
+		stream,
+		&w.queue,
+		w.encodersMap,
+		w.needReceiveLastSeqNo(),
+		w.writerInstanceID,
+		ep,
+	)
+
+	return NewSingleStreamWriter(connectCtx, streamCfg)
 }
 
 func (w *WriterReconnector) needReceiveLastSeqNo() bool {
@@ -486,45 +735,16 @@ func (w *WriterReconnector) needReceiveLastSeqNo() bool {
 	return res
 }
 
-func (w *WriterReconnector) connectWithTimeout(streamLifetimeContext context.Context) (RawTopicWriterStream, error) {
-	connectCtx, connectCancel := xcontext.WithCancel(streamLifetimeContext)
-
-	type resT struct {
-		stream RawTopicWriterStream
-		err    error
-	}
-	resCh := make(chan resT, 1)
-
-	go func() {
-		defer func() {
-			p := recover()
-			if p != nil {
-				resCh <- resT{
-					stream: nil,
-					err:    xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: panic while connect to topic writer: %+v", p))),
-				}
-			}
-		}()
-
-		stream, err := w.cfg.Connect(connectCtx, w.cfg.Tracer)
-		resCh <- resT{stream: stream, err: err}
+func (w *WriterReconnector) connectWithTimeout(ctx context.Context) (stream RawTopicWriterStream, err error) {
+	defer func() {
+		p := recover()
+		if p != nil {
+			stream = nil
+			err = xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: panic while connect to topic writer: %+v", p)))
+		}
 	}()
 
-	timer := time.NewTimer(w.cfg.connectTimeout)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		connectCancel()
-
-		return nil, xerrors.WithStackTrace(errConnTimeout)
-	case res := <-resCh:
-		// force no cancel connect context - because it will break stream
-		// context will cancel by cancel streamLifetimeContext while reconnect or stop connection
-		_ = connectCancel
-
-		return res.stream, res.err
-	}
+	return w.cfg.Connect(ctx, w.cfg.Tracer)
 }
 
 func (w *WriterReconnector) onAckReceived(count int) {
@@ -562,7 +782,7 @@ func (w *WriterReconnector) onWriterChange(writerStream *SingleStreamWriter) {
 	}
 }
 
-func (w *WriterReconnector) WaitInit(ctx context.Context) (info InitialInfo, err error) {
+func (w *WriterReconnector) waitInit(ctx context.Context) (info InitialInfo, err error) {
 	if ctx.Err() != nil {
 		return InitialInfo{}, ctx.Err()
 	}
@@ -575,6 +795,16 @@ func (w *WriterReconnector) WaitInit(ctx context.Context) (info InitialInfo, err
 	case <-w.initDoneCh:
 		return w.initInfo, nil
 	}
+}
+
+func (w *WriterReconnector) WaitInit(ctx context.Context) error {
+	_, err := w.waitInit(ctx)
+
+	return err
+}
+
+func (w *WriterReconnector) WaitInitInfo(ctx context.Context) (info InitialInfo, err error) {
+	return w.waitInit(ctx)
 }
 
 func (w *WriterReconnector) onWriterInitCallbackHandler(writerStream *SingleStreamWriter) {
@@ -611,19 +841,6 @@ func (w *WriterReconnector) waitFirstInitResponse(ctx context.Context) error {
 	}
 }
 
-func (w *WriterReconnector) createWriterStreamConfig(stream RawTopicWriterStream) SingleStreamWriterConfig {
-	cfg := newSingleStreamWriterConfig(
-		w.cfg.WritersCommonConfig,
-		stream,
-		&w.queue,
-		w.encodersMap,
-		w.needReceiveLastSeqNo(),
-		w.writerInstanceID,
-	)
-
-	return cfg
-}
-
 func (w *WriterReconnector) GetSessionID() (sessionID string) {
 	w.m.WithLock(func() {
 		sessionID = w.sessionID
@@ -637,9 +854,9 @@ func allMessagesHasSameBufCodec(messages []messageWithDataContent) bool {
 		return true
 	}
 
-	codec := messages[0].bufCodec
+	codec := messages[0].BufCodec
 	for i := range messages {
-		if messages[i].bufCodec != codec {
+		if messages[i].BufCodec != codec {
 			return false
 		}
 	}
@@ -653,12 +870,12 @@ func splitMessagesByBufCodec(messages []messageWithDataContent) (res [][]message
 	}
 
 	currentGroupStart := 0
-	currentCodec := messages[0].bufCodec
+	currentCodec := messages[0].BufCodec
 	for i := range messages {
-		if messages[i].bufCodec != currentCodec {
+		if messages[i].BufCodec != currentCodec {
 			res = append(res, messages[currentGroupStart:i:i])
 			currentGroupStart = i
-			currentCodec = messages[i].bufCodec
+			currentCodec = messages[i].BufCodec
 		}
 	}
 	res = append(res, messages[currentGroupStart:len(messages):len(messages)])
@@ -671,16 +888,16 @@ func createWriteRequest(messages []messageWithDataContent, targetCodec rawtopicc
 	err error,
 ) {
 	for i := 1; i < len(messages); i++ {
-		if messages[i-1].tx != messages[i].tx {
+		if messages[i-1].Tx != messages[i].Tx {
 			return nil, xerrors.WithStackTrace(errDiffetentTransactions)
 		}
 	}
 
 	res = &rawtopicwriter.WriteRequest{}
 
-	if len(messages) > 0 && messages[0].tx != nil {
-		res.Tx.ID = messages[0].tx.ID()
-		res.Tx.Session = messages[0].tx.SessionID()
+	if len(messages) > 0 && messages[0].Tx != nil {
+		res.Tx.ID = messages[0].Tx.ID()
+		res.Tx.Session = messages[0].Tx.SessionID()
 	}
 
 	res.Codec = targetCodec
@@ -703,12 +920,12 @@ func createRawMessageData(
 	res.SeqNo = mess.SeqNo
 
 	switch {
-	case mess.futurePartitioning.hasPartitionID:
+	case mess.FuturePartitioning.HasPartitionID:
 		res.Partitioning.Type = rawtopicwriter.PartitioningPartitionID
-		res.Partitioning.PartitionID = mess.futurePartitioning.partitionID
-	case mess.futurePartitioning.messageGroupID != "":
+		res.Partitioning.PartitionID = mess.FuturePartitioning.PartitionID
+	case mess.FuturePartitioning.MessageGroupID != "":
 		res.Partitioning.Type = rawtopicwriter.PartitioningMessageGroupID
-		res.Partitioning.MessageGroupID = mess.futurePartitioning.messageGroupID
+		res.Partitioning.MessageGroupID = mess.FuturePartitioning.MessageGroupID
 	default:
 		// pass
 	}
@@ -729,7 +946,7 @@ func createRawMessageData(
 	return res, err
 }
 
-func calculateAllowedCodecs(forceCodec rawtopiccommon.Codec, multiEncoder *MultiEncoder,
+func calculateAllowedCodecs(forceCodec rawtopiccommon.Codec, multiEncoder *topicwritercommon.MultiEncoder,
 	serverCodecs rawtopiccommon.SupportedCodecs,
 ) rawtopiccommon.SupportedCodecs {
 	if forceCodec != rawtopiccommon.CodecUNSPECIFIED {

@@ -3,8 +3,8 @@ package xerrors
 import (
 	"fmt"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xslices"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xslices"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 )
 
 func Join(errs ...error) error {
@@ -43,7 +43,7 @@ func (e *joinError) Error() string {
 	return b.String()
 }
 
-func (e *joinError) As(target interface{}) bool {
+func (e *joinError) As(target any) bool {
 	for _, err := range e.errs {
 		if As(err, target) {
 			return true

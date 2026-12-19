@@ -9,8 +9,9 @@ import (
 	grpcCodes "google.golang.org/grpc/codes"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
-	balancerConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -23,7 +24,7 @@ type Config struct {
 	trace              *trace.Driver
 	dialTimeout        time.Duration
 	connectionTTL      time.Duration
-	balancerConfig     *balancerConfig.Config
+	balancerPolicy     policy.Policy
 	secure             bool
 	endpoint           string
 	database           string
@@ -46,6 +47,15 @@ func (c *Config) ExcludeGRPCCodesForPessimization() []grpcCodes.Code {
 	return c.excludeGRPCCodesForPessimization
 }
 
+// DisableOptimisticUnban reports whether optimistic unban is disabled.
+//
+// Deprecated: Optimistic unban is now always disabled (this method always returns true).
+// Will be removed after Nov 2026.
+// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
+func (c *Config) DisableOptimisticUnban() bool {
+	return true
+}
+
 // GrpcDialOptions reports about used grpc dialing options
 func (c *Config) GrpcDialOptions() []grpc.DialOption {
 	return append(
@@ -64,9 +74,8 @@ func (c *Config) Meta() *meta.Meta {
 	return c.meta
 }
 
-// ConnectionTTL defines interval for parking grpc connections.
-//
-// If ConnectionTTL is zero - connections are not park.
+// ConnectionTTL returns the idle timeout override for pooled gRPC channels.
+// A non-positive value leaves the gRPC setting unchanged.
 func (c *Config) ConnectionTTL() time.Duration {
 	return c.connectionTTL
 }
@@ -86,8 +95,7 @@ func (c *Config) TLSConfig() *tls.Config {
 	return c.tlsConfig
 }
 
-// DialTimeout is the maximum amount of time a dial will wait for a connect to
-// complete.
+// DialTimeout limits the blocking dial used for endpoint discovery.
 //
 // If DialTimeout is zero then no timeout is used.
 func (c *Config) DialTimeout() time.Duration {
@@ -104,10 +112,9 @@ func (c *Config) Trace() *trace.Driver {
 	return c.trace
 }
 
-// Balancer is an optional configuration related to selected balancer.
-// That is, some balancing methods allow to be configured.
-func (c *Config) Balancer() *balancerConfig.Config {
-	return c.balancerConfig
+// Balancer returns the configured endpoint-selection policy.
+func (c *Config) Balancer() policy.Policy {
+	return c.balancerPolicy
 }
 
 type Option func(c *Config)
@@ -145,6 +152,10 @@ func WithDatabase(database string) Option {
 // WithCertificate appends certificate to TLS config root certificates
 func WithCertificate(certificate *x509.Certificate) Option {
 	return func(c *Config) {
+		if c.tlsConfig.RootCAs == nil {
+			// nil RootCAs means the host's root CA set, keep it when adding a certificate
+			c.tlsConfig.RootCAs = certPool()
+		}
 		c.tlsConfig.RootCAs.AddCert(certificate)
 	}
 }
@@ -158,9 +169,13 @@ func WithTLSConfig(tlsConfig *tls.Config) Option {
 	}
 }
 
-func WithTrace(t trace.Driver, opts ...trace.DriverComposeOption) Option { //nolint:gocritic
+func WithTrace(t trace.Driver) Option { //nolint:gocritic
 	return func(c *Config) {
-		c.trace = c.trace.Compose(&t, opts...)
+		var opts []gtrace.DriverComposeOption
+		if cb := c.PanicCallback(); cb != nil {
+			opts = append(opts, gtrace.WithDriverPanicCallback(cb))
+		}
+		c.trace = gtrace.Compose(c.trace, &t, opts...)
 	}
 }
 
@@ -171,9 +186,9 @@ func WithRetryBudget(b budget.Budget) Option {
 	}
 }
 
-func WithTraceRetry(t *trace.Retry, opts ...trace.RetryComposeOption) Option {
+func WithTraceRetry(t *trace.Retry) Option {
 	return func(c *Config) {
-		config.SetTraceRetry(&c.Common, t, opts...)
+		config.SetTraceRetry(&c.Common, t)
 	}
 }
 
@@ -181,6 +196,19 @@ func WithTraceRetry(t *trace.Retry, opts ...trace.RetryComposeOption) Option {
 func WithApplicationName(applicationName string) Option {
 	return func(c *Config) {
 		c.metaOptions = append(c.metaOptions, meta.WithApplicationNameOption(applicationName))
+	}
+}
+
+// WithBuildInfo adds provided framework name with its version to all API requests
+// via the x-ydb-sdk-build-info header. The frameworkName and frameworkVersion
+// must not contain semicolons (";"). Invalid values are silently ignored.
+func WithBuildInfo(frameworkName string, frameworkVersion string) Option {
+	if err := meta.ValidateBuildInfo(frameworkName, frameworkVersion); err != nil {
+		return nil // wrong frameworkName or frameworkVersion will not apply
+	}
+
+	return func(c *Config) {
+		c.metaOptions = append(c.metaOptions, meta.WithBuildInfo(frameworkName, frameworkVersion))
 	}
 }
 
@@ -195,6 +223,9 @@ func WithUserAgent(userAgent string) Option {
 	}
 }
 
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(c *Config) {
 		c.connectionTTL = ttl
@@ -239,7 +270,7 @@ func WithNoAutoRetry() Option {
 }
 
 // WithPanicCallback applies panic callback to config
-func WithPanicCallback(panicCallback func(e interface{})) Option {
+func WithPanicCallback(panicCallback func(e any)) Option {
 	return func(c *Config) {
 		config.SetPanicCallback(&c.Common, panicCallback)
 	}
@@ -264,9 +295,9 @@ func WithGrpcMaxMessageSize(sizeBytes int) Option {
 	}
 }
 
-func WithBalancer(balancer *balancerConfig.Config) Option {
+func WithBalancer(policy policy.Policy) Option {
 	return func(c *Config) {
-		c.balancerConfig = balancer
+		c.balancerPolicy = policy
 	}
 }
 
@@ -290,7 +321,22 @@ func WithTLSSInsecureSkipVerify() Option {
 	}
 }
 
-// WithGrpcOptions appends custom grpc dial options to defaults
+// WithGrpcOptions appends custom gRPC dial options to the defaults.
+// Pooled channels use grpc.NewClient, which ignores blocking dial options such as grpc.WithBlock.
+// To wait for a ready transport, use grpc.WaitForReady(true) with an RPC deadline.
+//
+// For resolvers registered only via grpc.WithResolvers, use a URI such as custom:///node.
+// The SDK treats opaque targets such as custom:123 as host:port.
+// Handle transient failures inside the resolver. If Build returns an error,
+// subsequent RPCs on the pooled channel may keep failing until it goes idle.
+//
+// If channel creation fails or the pool releases an unused entry before its
+// first RPC, the call ends before gRPC runs interceptors or channel-default
+// OnFinish callbacks. The SDK still runs per-call OnFinish callbacks.
+//
+// Closing a pooled channel cancels its gRPC streams. Stream interceptors must
+// arrange cancellation for work that waits before calling the streamer or
+// runs on a different channel.
 func WithGrpcOptions(option ...grpc.DialOption) Option {
 	return func(c *Config) {
 		c.grpcOptions = append(c.grpcOptions, option...)
@@ -304,6 +350,14 @@ func ExcludeGRPCCodesForPessimization(codes ...grpcCodes.Code) Option {
 			codes...,
 		)
 	}
+}
+
+// WithDisableOptimisticUnban
+//
+// Deprecated: will be removed after Nov 2026.
+// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
+func WithDisableOptimisticUnban() Option {
+	return func(c *Config) {}
 }
 
 func New(opts ...Option) *Config {

@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
 func TestLevelFromContext(t *testing.T) {
@@ -69,7 +69,7 @@ func TestWithNamesRaceRegression(t *testing.T) {
 
 		start := make(chan bool)
 		finished := make(chan bool)
-		for i := 0; i < count; i++ {
+		for i := range count {
 			go func(index int) {
 				<-start
 				res[index] = WithNames(ctx, strconv.Itoa(index))
@@ -80,13 +80,47 @@ func TestWithNamesRaceRegression(t *testing.T) {
 		time.Sleep(time.Microsecond)
 		close(start)
 
-		for i := 0; i < count; i++ {
+		for range count {
 			<-finished
 		}
 
-		for i := 0; i < count; i++ {
+		for i := range count {
 			expected := []string{"test", "test", "test", strconv.Itoa(i)}
 			require.Equal(t, expected, NamesFromContext(res[i]))
 		}
 	})
+}
+
+func TestFieldsFromContext(t *testing.T) {
+	for _, tt := range []struct {
+		ctx    context.Context //nolint:containedctx
+		fields []Field
+	}{
+		{
+			ctx:    context.Background(),
+			fields: nil,
+		},
+		{
+			ctx:    WithFields(context.Background(), String("a", "1"), String("b", "1")),
+			fields: []Field{String("a", "1"), String("b", "1")},
+		},
+		{
+			ctx: WithFields(
+				WithFields(context.Background(), String("a", "1"), String("b", "1")),
+				String("a", "1"), String("b", "1"),
+			),
+			fields: []Field{String("a", "1"), String("b", "1"), String("a", "1"), String("b", "1")},
+		},
+		{
+			ctx: WithFields(
+				WithFields(context.Background(), String("a", "1"), String("b", "1")),
+				String("a", "3"),
+			),
+			fields: []Field{String("a", "1"), String("b", "1"), String("a", "3")},
+		},
+	} {
+		t.Run("", func(t *testing.T) {
+			require.Equal(t, tt.fields, FieldsFromContext(tt.ctx))
+		})
+	}
 }

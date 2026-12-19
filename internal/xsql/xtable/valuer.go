@@ -2,10 +2,11 @@ package xtable
 
 import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/scanner"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/common"
 )
 
 type valuer struct {
-	v interface{}
+	v any
 }
 
 func (v *valuer) UnmarshalYDB(raw scanner.RawValue) error {
@@ -14,6 +15,6 @@ func (v *valuer) UnmarshalYDB(raw scanner.RawValue) error {
 	return nil
 }
 
-func (v *valuer) Value() interface{} {
-	return v.v
+func (v *valuer) Value() any {
+	return common.ToDatabaseSQLValue(v.v)
 }

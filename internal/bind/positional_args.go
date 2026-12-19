@@ -6,7 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 )
 
@@ -58,6 +58,13 @@ func (m PositionalArgs) ToYdb(sql string, args ...any) (
 	}
 
 	if len(args) != position {
+		// If no positional '?' were found, this binder has nothing to do with these
+		// args — they may be intended for another binder (e.g. NumericArgs).
+		// Pass them through unchanged.
+		if position == 0 {
+			return buffer.String(), args, nil
+		}
+
 		return "", nil, xerrors.WithStackTrace(
 			fmt.Errorf("%w: (positional args %d, query args %d)", ErrInconsistentArgs, position, len(args)),
 		)
@@ -102,6 +109,10 @@ func positionalArgsStateFn(l *sqlLexer) stateFn {
 				return multilineCommentState
 			}
 		case utf8.RuneError:
+			if width > 0 { // not the end of input: U+FFFD itself or an invalid byte
+				continue
+			}
+
 			if l.pos-l.start > 0 {
 				l.parts = append(l.parts, l.src[l.start:l.pos])
 				l.start = l.pos

@@ -1,7 +1,6 @@
 package log
 
 import (
-	"context"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
@@ -9,6 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/kv"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/secret"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -25,7 +25,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamLifeCycleEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "reconnect")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "reconnect")
 		start := time.Now()
 		l.Log(ctx, "topic reader reconnect starting...")
 
@@ -40,7 +40,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamLifeCycleEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "reconnect", "request")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "reconnect", "request")
 		l.Log(ctx, "topic reader reconnect request",
 			kv.NamedError("reason", info.Reason),
 			kv.Bool("was_sent", info.WasSent),
@@ -52,7 +52,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderPartitionEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "partition", "read", "start", "response")
+		ctx := withFromPtr(info.PartitionContext, TRACE, "ydb", "topic", "reader", "partition", "read", "start", "response")
 		start := time.Now()
 		l.Log(ctx, "topic reader start partition read response starting...",
 			kv.String("topic", info.Topic),
@@ -97,7 +97,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderPartitionEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "partition", "read", "stop", "response")
+		ctx := withContext(info.PartitionContext, TRACE, "ydb", "topic", "reader", "partition", "read", "stop", "response")
 		start := time.Now()
 		l.Log(ctx, "topic reader stop partition read response starting...",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
@@ -133,7 +133,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(*info.RequestContext, TRACE, "ydb", "topic", "reader", "commit")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "commit")
 		start := time.Now()
 		l.Log(ctx, "topic reader commit starting...",
 			kv.String("topic", info.Topic),
@@ -170,10 +170,10 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "send", "commit", "message")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "send", "commit", "message")
 		start := time.Now()
 
-		commitInfo := info.CommitsInfo.GetCommitsInfo()
+		commitInfo := safeCommitInfos(info.CommitsInfo)
 		for i := range commitInfo {
 			l.Log(ctx, "topic reader send commit message starting...",
 				kv.String("topic", commitInfo[i].Topic),
@@ -211,7 +211,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "committed", "notify")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "committed", "notify")
 		l.Log(ctx, "topic reader received commit ack",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
 			kv.String("topic", info.Topic),
@@ -224,7 +224,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "close")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "close")
 		start := time.Now()
 		l.Log(ctx, "topic reader close starting...",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
@@ -253,19 +253,19 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "init")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "init")
 		start := time.Now()
 		l.Log(ctx, "topic reader init starting...",
 			kv.String("pre_init_reader_connection_id", info.PreInitReaderConnectionID),
-			kv.String("consumer", info.InitRequestInfo.GetConsumer()),
-			kv.Strings("topics", info.InitRequestInfo.GetTopics()),
+			kv.String("consumer", safeTopicConsumer(info.InitRequestInfo)),
+			kv.Strings("topics", safeTopicTopics(info.InitRequestInfo)),
 		)
 
 		return func(doneInfo trace.TopicReaderInitDoneInfo) {
 			fields := []Field{
 				kv.String("pre_init_reader_connection_id", info.PreInitReaderConnectionID),
-				kv.String("consumer", info.InitRequestInfo.GetConsumer()),
-				kv.Strings("topics", info.InitRequestInfo.GetTopics()),
+				kv.String("consumer", safeTopicConsumer(info.InitRequestInfo)),
+				kv.Strings("topics", safeTopicTopics(info.InitRequestInfo)),
 				kv.Latency(start),
 			}
 			if doneInfo.Error == nil {
@@ -284,7 +284,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "error")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "error")
 		l.Log(WithLevel(ctx, INFO), "topic reader has grpc stream error",
 			kv.Error(info.Error),
 			kv.String("reader_connection_id", info.ReaderConnectionID),
@@ -299,7 +299,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "update", "token")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "update", "token")
 		start := time.Now()
 		l.Log(ctx, "topic reader token update starting...",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
@@ -347,7 +347,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderMessageEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "sent", "data", "request")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "sent", "data", "request")
 		l.Log(ctx, "topic reader sent data request",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
 			kv.Int("request_bytes", info.RequestBytes),
@@ -360,12 +360,12 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderMessageEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "receive", "data", "response")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "receive", "data", "response")
 		start := time.Now()
-		partitionsCount, batchesCount, messagesCount := info.DataResponse.GetPartitionBatchMessagesCounts()
+		partitionsCount, batchesCount, messagesCount := safeDataResponseCounts(info.DataResponse)
 		l.Log(ctx, "topic reader data response received, process starting...",
 			kv.String("reader_connection_id", info.ReaderConnectionID),
-			kv.Int("received_bytes", info.DataResponse.GetBytesSize()),
+			kv.Int("received_bytes", safeDataResponseBytes(info.DataResponse)),
 			kv.Int("local_capacity", info.LocalBufferSizeAfterReceive),
 			kv.Int("partitions_count", partitionsCount),
 			kv.Int("batches_count", batchesCount),
@@ -376,7 +376,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 			if doneInfo.Error == nil {
 				l.Log(ctx, "topic reader data response received and process done",
 					kv.String("reader_connection_id", info.ReaderConnectionID),
-					kv.Int("received_bytes", info.DataResponse.GetBytesSize()),
+					kv.Int("received_bytes", safeDataResponseBytes(info.DataResponse)),
 					kv.Int("local_capacity", info.LocalBufferSizeAfterReceive),
 					kv.Int("partitions_count", partitionsCount),
 					kv.Int("batches_count", batchesCount),
@@ -387,7 +387,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 				l.Log(WithLevel(ctx, WARN), "topic reader data response received and process failed",
 					kv.Error(doneInfo.Error),
 					kv.String("reader_connection_id", info.ReaderConnectionID),
-					kv.Int("received_bytes", info.DataResponse.GetBytesSize()),
+					kv.Int("received_bytes", safeDataResponseBytes(info.DataResponse)),
 					kv.Int("local_capacity", info.LocalBufferSizeAfterReceive),
 					kv.Int("partitions_count", partitionsCount),
 					kv.Int("batches_count", batchesCount),
@@ -404,7 +404,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderMessageEvents == 0 {
 			return nil
 		}
-		ctx := with(*info.RequestContext, TRACE, "ydb", "topic", "reader", "read", "messages")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "read", "messages")
 		start := time.Now()
 		l.Log(ctx, "topic read messages, waiting...",
 			kv.Int("min_count", info.MinCount),
@@ -436,7 +436,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicReaderMessageEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "reader", "unknown", "grpc", "message")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "reader", "unknown", "grpc", "message")
 		l.Log(WithLevel(ctx, INFO), "topic reader received unknown grpc message",
 			kv.Error(info.Error),
 			kv.String("reader_connection_id", info.ReaderConnectionID),
@@ -451,11 +451,11 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		}
 
 		start := time.Now()
-		ctx := with(*startInfo.Context, TRACE, "ydb", "topic", "reader", "customer", "popbatchtx")
+		ctx := withFromPtr(startInfo.Context, TRACE, "ydb", "topic", "reader", "customer", "popbatchtx")
 		l.Log(WithLevel(ctx, TRACE), "topic reader pop batch tx starting...",
 			kv.Int64("reader_id", startInfo.ReaderID),
 			kv.String("transaction_session_id", startInfo.TransactionSessionID),
-			kv.String("transaction_id", startInfo.Tx.ID()),
+			kv.String("transaction_id", safeTxID(startInfo.Tx)),
 		)
 
 		return func(doneInfo trace.TopicReaderPopBatchTxDoneInfo) {
@@ -464,7 +464,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, DEBUG), "topic reader pop batch tx done",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Int("messaged_count", doneInfo.MessagesCount),
 					kv.Int64("start_offset", doneInfo.StartOffset),
 					kv.Int64("end_offset", doneInfo.EndOffset),
@@ -476,7 +476,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, WARN), "topic reader pop batch tx failed",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Error(doneInfo.Error),
 					kv.Latency(start),
 					kv.Version(),
@@ -495,12 +495,12 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		}
 
 		start := time.Now()
-		ctx := with(*startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "popbatchtx_on_stream")
+		ctx := withFromPtr(startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "popbatchtx_on_stream")
 		l.Log(WithLevel(ctx, TRACE), "topic reader pop batch tx on stream level starting...",
 			kv.Int64("reader_id", startInfo.ReaderID),
 			kv.String("reader_connection_id", startInfo.ReaderConnectionID),
 			kv.String("transaction_session_id", startInfo.TransactionSessionID),
-			kv.String("transaction_id", startInfo.Tx.ID()),
+			kv.String("transaction_id", safeTxID(startInfo.Tx)),
 			kv.Version(),
 		)
 
@@ -510,7 +510,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, DEBUG), "topic reader pop batch tx on stream level done",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Latency(start),
 					kv.Version(),
 				)
@@ -519,7 +519,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, WARN), "topic reader pop batch tx on stream level failed",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Error(doneInfo.Error),
 					kv.Latency(start),
 					kv.Version(),
@@ -538,12 +538,12 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		}
 
 		start := time.Now()
-		ctx := with(*startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "update_offsets")
+		ctx := withFromPtr(startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "update_offsets")
 		l.Log(WithLevel(ctx, TRACE), "update offsets in transaction starting...",
 			kv.Int64("reader_id", startInfo.ReaderID),
 			kv.String("reader_connection_id", startInfo.ReaderConnectionID),
 			kv.String("transaction_session_id", startInfo.TransactionSessionID),
-			kv.String("transaction_id", startInfo.Tx.ID()),
+			kv.String("transaction_id", safeTxID(startInfo.Tx)),
 			kv.Version(),
 		)
 
@@ -553,7 +553,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, DEBUG), "update offsets in transaction starting done",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Latency(start),
 					kv.Version(),
 				)
@@ -562,7 +562,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, WARN), "update offsets in transaction starting failed",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Error(doneInfo.Error),
 					kv.Latency(start),
 					kv.Version(),
@@ -581,12 +581,12 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		}
 
 		start := time.Now()
-		ctx := with(*startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "update_offsets")
+		ctx := withFromPtr(startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "rollback")
 		l.Log(WithLevel(ctx, TRACE), "topic reader rollback transaction starting...",
 			kv.Int64("reader_id", startInfo.ReaderID),
 			kv.String("reader_connection_id", startInfo.ReaderConnectionID),
 			kv.String("transaction_session_id", startInfo.TransactionSessionID),
-			kv.String("transaction_id", startInfo.Tx.ID()),
+			kv.String("transaction_id", safeTxID(startInfo.Tx)),
 			kv.Version(),
 		)
 
@@ -596,7 +596,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, DEBUG), "topic reader rollback transaction done",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Latency(start),
 					kv.Version(),
 				)
@@ -605,7 +605,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 					WithLevel(ctx, WARN), "topic reader rollback transaction failed",
 					kv.Int64("reader_id", startInfo.ReaderID),
 					kv.String("transaction_session_id", startInfo.TransactionSessionID),
-					kv.String("transaction_id", startInfo.Tx.ID()),
+					kv.String("transaction_id", safeTxID(startInfo.Tx)),
 					kv.Error(doneInfo.RollbackError),
 					kv.Latency(start),
 					kv.Version(),
@@ -627,12 +627,12 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		start := time.Now()
 
 		return func(doneInfo trace.TopicReaderTransactionCompletedDoneInfo) {
-			ctx := with(*startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "update_offsets")
+			ctx := withFromPtr(startInfo.Context, TRACE, "ydb", "topic", "reader", "transaction", "completed")
 			l.Log(WithLevel(ctx, TRACE), "topic reader transaction completed",
 				kv.Int64("reader_id", startInfo.ReaderID),
 				kv.String("reader_connection_id", startInfo.ReaderConnectionID),
 				kv.String("transaction_session_id", startInfo.TransactionSessionID),
-				kv.String("transaction_id", startInfo.Tx.ID()),
+				kv.String("transaction_id", safeTxID(startInfo.Tx)),
 				kv.Latency(start),
 				kv.Version(),
 			)
@@ -648,7 +648,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamLifeCycleEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "reconnect")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "reconnect")
 		start := time.Now()
 		l.Log(ctx, "connect to topic writer stream starting...",
 			kv.String("topic", info.Topic),
@@ -694,7 +694,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamLifeCycleEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "stream", "init")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "stream", "init")
 		start := time.Now()
 		l.Log(ctx, "topic writer init stream starting...",
 			kv.String("topic", info.Topic),
@@ -703,23 +703,25 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		)
 
 		return func(doneInfo trace.TopicWriterInitStreamDoneInfo) {
-			if doneInfo.Error == nil {
-				l.Log(WithLevel(ctx, DEBUG), "topic writer init stream done",
-					kv.Error(doneInfo.Error),
-					kv.String("topic", info.Topic),
-					kv.String("producer_id", info.ProducerID),
-					kv.String("writer_instance_id", info.WriterInstanceID),
-					kv.Latency(start),
-					kv.String("session_id", doneInfo.SessionID),
+			fields := []Field{
+				kv.String("topic", info.Topic),
+				kv.String("producer_id", info.ProducerID),
+				kv.String("writer_instance_id", info.WriterInstanceID),
+				kv.Latency(start),
+				kv.String("session_id", doneInfo.SessionID),
+			}
+			if !isNil(doneInfo.Endpoint) {
+				fields = append(fields,
+					kv.Int64("node_id", safeEndpointNodeID(doneInfo.Endpoint)),
+					kv.String("address", safeEndpointAddress(doneInfo.Endpoint)),
+					kv.String("location", safeEndpointLocation(doneInfo.Endpoint)),
 				)
+			}
+			if doneInfo.Error == nil {
+				l.Log(WithLevel(ctx, DEBUG), "topic writer init stream done", fields...)
 			} else {
 				l.Log(WithLevel(ctx, WARN), "topic writer init stream failed",
-					kv.Error(doneInfo.Error),
-					kv.String("topic", info.Topic),
-					kv.String("producer_id", info.ProducerID),
-					kv.String("writer_instance_id", info.WriterInstanceID),
-					kv.Latency(start),
-					kv.String("session_id", doneInfo.SessionID),
+					append(append(fields, kv.Error(doneInfo.Error)), kv.Version())...,
 				)
 			}
 		}
@@ -734,7 +736,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		start := time.Now()
 
 		return func(doneInfo trace.TopicOnWriterBeforeCommitTransactionDoneInfo) {
-			ctx := with(*info.Ctx, TRACE, "ydb", "topic", "writer", "beforecommit")
+			ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "beforecommit")
 			l.Log(ctx, "topic writer wait of flush messages before commit transaction",
 				kv.String("kqp_session_id", info.KqpSessionID),
 				kv.String("topic_session_id_start", info.TopicSessionID),
@@ -750,7 +752,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		start := time.Now()
 
 		return func(doneInfo trace.TopicOnWriterAfterFinishTransactionDoneInfo) {
-			ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "beforecommit")
+			ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "beforecommit")
 			l.Log(ctx, "topic writer close writer after transaction finished",
 				kv.String("kqp_session_id", info.SessionID),
 				kv.String("tx_id", info.TransactionID),
@@ -762,7 +764,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamLifeCycleEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "close")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "close")
 		start := time.Now()
 		l.Log(ctx, "topic writer close starting...",
 			kv.String("writer_instance_id", info.WriterInstanceID),
@@ -793,7 +795,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "compress", "messages")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "compress", "messages")
 		start := time.Now()
 		l.Log(ctx, "topic writer compress messages starting...",
 			kv.String("writer_instance_id", info.WriterInstanceID),
@@ -836,7 +838,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamEvents == 0 {
 			return nil
 		}
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "send", "messages")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "send", "messages")
 		start := time.Now()
 		l.Log(ctx, "topic writer send messages starting...",
 			kv.String("writer_instance_id", info.WriterInstanceID),
@@ -873,8 +875,8 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamEvents == 0 {
 			return
 		}
-		acks := info.Acks.GetAcks()
-		ctx := with(context.Background(), DEBUG, "ydb", "topic", "writer", "receive", "result")
+		acks := safeWriterAcks(info.Acks)
+		ctx := withFromPtr(info.Context, DEBUG, "ydb", "topic", "writer", "receive", "result")
 		l.Log(ctx, "topic writer received result from server",
 			kv.String("writer_instance_id", info.WriterInstanceID),
 			kv.String("session_id", info.SessionID),
@@ -895,7 +897,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 			return
 		}
 
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "grpc")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "grpc")
 		l.Log(
 			ctx, "topic writer sent grpc message (message body and metadata are removed)",
 			kv.String("topic_stream_internal_id", info.TopicStreamInternalID),
@@ -911,7 +913,7 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 			return
 		}
 
-		ctx := with(context.Background(), TRACE, "ydb", "topic", "writer", "grpc")
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "writer", "grpc")
 		l.Log(
 			ctx, "topic writer received grpc message (message body and metadata are removed)",
 			kv.String("topic_stream_internal_id", info.TopicStreamInternalID),
@@ -926,12 +928,362 @@ func internalTopic(l Logger, d trace.Detailer) (t trace.Topic) {
 		if d.Details()&trace.TopicWriterStreamEvents == 0 {
 			return
 		}
-		ctx := with(context.Background(), DEBUG, "ydb", "topic", "writer", "read", "unknown", "grpc", "message")
+		ctx := withFromPtr(info.Context, DEBUG, "ydb", "topic", "writer", "read", "unknown", "grpc", "message")
 		l.Log(ctx, "topic writer receive unknown grpc message from server",
 			kv.Error(info.Error),
 			kv.String("writer_instance_id", info.WriterInstanceID),
 			kv.String("session_id", info.SessionID),
 		)
+	}
+
+	///
+	/// Topic Listener
+	///
+	t.OnListenerStart = func(info trace.TopicListenerStartInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, INFO, "ydb", "topic", "listener", "start")
+		l.Log(ctx, "topic listener starting",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("consumer", info.Consumer),
+			kv.Error(info.Error),
+		)
+	}
+
+	t.OnListenerInit = func(info trace.TopicListenerInitStartInfo) func(doneInfo trace.TopicListenerInitDoneInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return nil
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "init")
+		start := time.Now()
+		l.Log(ctx, "topic listener init starting...",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("consumer", info.Consumer),
+			kv.Strings("topic_selectors", info.TopicSelectors),
+		)
+
+		return func(doneInfo trace.TopicListenerInitDoneInfo) {
+			fields := []Field{
+				kv.String("listener_id", info.ListenerID),
+				kv.String("consumer", info.Consumer),
+				kv.Strings("topic_selectors", info.TopicSelectors),
+				kv.Latency(start),
+			}
+			if doneInfo.SessionID != "" {
+				fields = append(fields, kv.String("session_id", doneInfo.SessionID))
+			}
+			if doneInfo.Error == nil {
+				l.Log(WithLevel(ctx, INFO), "topic listener init done", fields...)
+			} else {
+				l.Log(WithLevel(ctx, WARN), "topic listener init failed",
+					append(fields,
+						kv.Error(doneInfo.Error),
+						kv.Version(),
+					)...,
+				)
+			}
+		}
+	}
+
+	t.OnListenerReceiveMessage = func(info trace.TopicListenerReceiveMessageInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "receive", "message")
+		fields := []Field{
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.String("message_type", info.MessageType),
+			kv.Int("bytes_size", info.BytesSize),
+		}
+		if info.Error == nil {
+			l.Log(ctx, "topic listener received message", fields...)
+		} else {
+			l.Log(WithLevel(ctx, WARN), "topic listener receive message failed",
+				append(fields,
+					kv.Error(info.Error),
+					kv.Version(),
+				)...,
+			)
+		}
+	}
+
+	t.OnListenerRouteMessage = func(info trace.TopicListenerRouteMessageInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "route", "message")
+		fields := []Field{
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.String("message_type", info.MessageType),
+			kv.Bool("worker_found", info.WorkerFound),
+		}
+		if info.PartitionSessionID != nil {
+			fields = append(fields, kv.Int64("partition_session_id", *info.PartitionSessionID))
+		}
+		if info.Error == nil {
+			l.Log(ctx, "topic listener routed message", fields...)
+		} else {
+			l.Log(WithLevel(ctx, ERROR), "topic listener route message failed",
+				append(fields,
+					kv.Error(info.Error),
+					kv.Version(),
+				)...,
+			)
+		}
+	}
+
+	t.OnListenerSplitMessage = func(info trace.TopicListenerSplitMessageInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "split", "message")
+		fields := []Field{
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.String("message_type", info.MessageType),
+			kv.Int("total_batches", info.TotalBatches),
+			kv.Int("total_partitions", info.TotalPartitions),
+			kv.Int("split_batches", info.SplitBatches),
+			kv.Int("routed_batches", info.RoutedBatches),
+		}
+		if info.Error == nil {
+			l.Log(ctx, "topic listener split message", fields...)
+		} else {
+			l.Log(WithLevel(ctx, ERROR), "topic listener split message failed",
+				append(fields,
+					kv.Error(info.Error),
+					kv.Version(),
+				)...,
+			)
+		}
+	}
+
+	t.OnListenerError = func(info trace.TopicListenerErrorInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, ERROR, "ydb", "topic", "listener", "error")
+		l.Log(ctx, "topic listener error",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.Error(info.Error),
+			kv.Version(),
+		)
+	}
+
+	t.OnListenerClose = func(info trace.TopicListenerCloseStartInfo) func(doneInfo trace.TopicListenerCloseDoneInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return nil
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "close")
+		start := time.Now()
+		l.Log(ctx, "topic listener close starting...",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.NamedError("reason", info.Reason),
+		)
+
+		return func(doneInfo trace.TopicListenerCloseDoneInfo) {
+			fields := []Field{
+				kv.String("listener_id", info.ListenerID),
+				kv.String("session_id", info.SessionID),
+				kv.NamedError("reason", info.Reason),
+				kv.Int("workers_closed", doneInfo.WorkersClosed),
+				kv.Latency(start),
+			}
+			if doneInfo.Error == nil {
+				l.Log(WithLevel(ctx, INFO), "topic listener close done", fields...)
+			} else {
+				l.Log(WithLevel(ctx, WARN), "topic listener close failed",
+					append(fields,
+						kv.Error(doneInfo.Error),
+						kv.Version(),
+					)...,
+				)
+			}
+		}
+	}
+
+	t.OnListenerSendDataRequest = func(info trace.TopicListenerSendDataRequestInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		fields := []Field{
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.String("message_type", info.MessageType),
+		}
+		if info.Error == nil {
+			ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "send", "data", "request")
+			l.Log(ctx, "topic listener send data request", fields...)
+		} else {
+			ctx := withFromPtr(info.Context, WARN, "ydb", "topic", "listener", "send", "data", "request")
+			l.Log(ctx, "topic listener send data request failed",
+				append(fields,
+					kv.Error(info.Error),
+					kv.Version(),
+				)...,
+			)
+		}
+	}
+
+	t.OnListenerUnknownMessage = func(info trace.TopicListenerUnknownMessageInfo) {
+		if d.Details()&trace.TopicListenerStreamEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, DEBUG, "ydb", "topic", "listener", "unknown", "message")
+		l.Log(ctx, "topic listener received unknown message",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.String("message_type", info.MessageType),
+			kv.Error(info.Error),
+			kv.Version(),
+		)
+	}
+
+	///
+	/// Topic Partition Worker
+	///
+	t.OnPartitionWorkerStart = func(info trace.TopicPartitionWorkerStartInfo) {
+		if d.Details()&trace.TopicListenerWorkerEvents == 0 {
+			return
+		}
+		ctx := withFromPtr(info.Context, INFO, "ydb", "topic", "listener", "partition", "worker", "start")
+		l.Log(ctx, "topic partition worker starting",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.Int64("partition_session_id", info.PartitionSessionID),
+			kv.Int64("partition_id", info.PartitionID),
+			kv.String("topic", info.Topic),
+		)
+	}
+
+	t.OnPartitionWorkerProcessMessage = func(
+		info trace.TopicPartitionWorkerProcessMessageStartInfo,
+	) func(doneInfo trace.TopicPartitionWorkerProcessMessageDoneInfo) {
+		if d.Details()&trace.TopicListenerWorkerEvents == 0 {
+			return nil
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "partition", "worker", "process", "message")
+		start := time.Now()
+		l.Log(ctx, "topic partition worker process message starting...",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.Int64("partition_session_id", info.PartitionSessionID),
+			kv.Int64("partition_id", info.PartitionID),
+			kv.String("topic", info.Topic),
+			kv.String("message_type", info.MessageType),
+			kv.Int("messages_count", info.MessagesCount),
+		)
+
+		return func(doneInfo trace.TopicPartitionWorkerProcessMessageDoneInfo) {
+			fields := []Field{
+				kv.String("listener_id", info.ListenerID),
+				kv.String("session_id", info.SessionID),
+				kv.Int64("partition_session_id", info.PartitionSessionID),
+				kv.Int64("partition_id", info.PartitionID),
+				kv.String("topic", info.Topic),
+				kv.String("message_type", info.MessageType),
+				kv.Int("messages_count", info.MessagesCount),
+				kv.Int("processed_messages", doneInfo.ProcessedMessages),
+				kv.Latency(start),
+			}
+			if doneInfo.Error == nil {
+				l.Log(ctx, "topic partition worker process message done", fields...)
+			} else {
+				l.Log(WithLevel(ctx, ERROR), "topic partition worker process message failed",
+					append(fields,
+						kv.Error(doneInfo.Error),
+						kv.Version(),
+					)...,
+				)
+			}
+		}
+	}
+
+	t.OnPartitionWorkerHandlerCall = func(
+		info trace.TopicPartitionWorkerHandlerCallStartInfo,
+	) func(doneInfo trace.TopicPartitionWorkerHandlerCallDoneInfo) {
+		if d.Details()&trace.TopicListenerWorkerEvents == 0 {
+			return nil
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "partition", "worker", "handler", "call")
+		start := time.Now()
+		l.Log(ctx, "topic partition worker handler call starting...",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.Int64("partition_session_id", info.PartitionSessionID),
+			kv.Int64("partition_id", info.PartitionID),
+			kv.String("topic", info.Topic),
+			kv.String("handler_type", info.HandlerType),
+			kv.Int("messages_count", info.MessagesCount),
+		)
+
+		return func(doneInfo trace.TopicPartitionWorkerHandlerCallDoneInfo) {
+			fields := []Field{
+				kv.String("listener_id", info.ListenerID),
+				kv.String("session_id", info.SessionID),
+				kv.Int64("partition_session_id", info.PartitionSessionID),
+				kv.Int64("partition_id", info.PartitionID),
+				kv.String("topic", info.Topic),
+				kv.String("handler_type", info.HandlerType),
+				kv.Int("messages_count", info.MessagesCount),
+				kv.Latency(start),
+			}
+			if doneInfo.Error == nil {
+				l.Log(ctx, "topic partition worker handler call done", fields...)
+			} else {
+				l.Log(WithLevel(ctx, WARN), "topic partition worker handler call failed",
+					append(fields,
+						kv.Error(doneInfo.Error),
+						kv.Version(),
+					)...,
+				)
+			}
+		}
+	}
+
+	t.OnPartitionWorkerStop = func(
+		info trace.TopicPartitionWorkerStopStartInfo,
+	) func(doneInfo trace.TopicPartitionWorkerStopDoneInfo) {
+		if d.Details()&trace.TopicListenerWorkerEvents == 0 {
+			return nil
+		}
+		ctx := withFromPtr(info.Context, TRACE, "ydb", "topic", "listener", "partition", "worker", "stop")
+		start := time.Now()
+		l.Log(ctx, "topic partition worker stop starting...",
+			kv.String("listener_id", info.ListenerID),
+			kv.String("session_id", info.SessionID),
+			kv.Int64("partition_session_id", info.PartitionSessionID),
+			kv.Int64("partition_id", info.PartitionID),
+			kv.String("topic", info.Topic),
+			kv.NamedError("reason", info.Reason),
+		)
+
+		return func(doneInfo trace.TopicPartitionWorkerStopDoneInfo) {
+			fields := []Field{
+				kv.String("listener_id", info.ListenerID),
+				kv.String("session_id", info.SessionID),
+				kv.Int64("partition_session_id", info.PartitionSessionID),
+				kv.Int64("partition_id", info.PartitionID),
+				kv.String("topic", info.Topic),
+				kv.NamedError("reason", info.Reason),
+				kv.Latency(start),
+			}
+			if doneInfo.Error == nil {
+				l.Log(WithLevel(ctx, INFO), "topic partition worker stop done", fields...)
+			} else {
+				l.Log(WithLevel(ctx, WARN), "topic partition worker stop failed",
+					append(fields,
+						kv.Error(doneInfo.Error),
+						kv.Version(),
+					)...,
+				)
+			}
+		}
 	}
 
 	return t
@@ -965,9 +1317,16 @@ func (s lazyProtoStringifer) String() string {
 				}
 			}()
 		}
+		clientMessage := writeRequest.GetClientMessage()
+		updateToken, ok := clientMessage.(*Ydb_Topic.StreamWriteMessage_FromClient_UpdateTokenRequest)
+		if ok {
+			token := updateToken.UpdateTokenRequest.GetToken()
+			updateToken.UpdateTokenRequest.Token = secret.Token(token)
+			defer func() {
+				updateToken.UpdateTokenRequest.Token = token
+			}()
+		}
 	}
 
-	res := protojson.MarshalOptions{AllowPartial: true}.Format(s.message)
-
-	return res
+	return protojson.MarshalOptions{AllowPartial: true}.Format(s.message)
 }

@@ -3,6 +3,8 @@ package bind
 import (
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 )
 
@@ -21,8 +23,57 @@ type testValuer struct {
 	value driver.Value
 }
 
+type (
+	testString  string
+	testUInt32  uint32
+	testInt32   int32
+	testBool    bool
+	testInt     int
+	testInt8    int8
+	testInt16   int16
+	testInt64   int64
+	testUint    uint
+	testUint8   uint8
+	testUint16  uint16
+	testUint64  uint64
+	testFloat32 float32
+	testFloat64 float64
+	testBytes   []byte
+)
+
 func (v testValuer) Value() (driver.Value, error) {
 	return v.value, nil
+}
+
+// testJSONMarshaler is a struct with a private json.RawMessage field that
+// implements json.Marshaler and json.Unmarshaler without inheriting driver.Valuer.
+type testJSONMarshaler struct {
+	raw json.RawMessage
+}
+
+func (j testJSONMarshaler) MarshalJSON() ([]byte, error) {
+	return j.raw, nil
+}
+
+func (j *testJSONMarshaler) UnmarshalJSON(data []byte) error {
+	j.raw = data
+
+	return nil
+}
+
+func (j *testJSONMarshaler) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		j.raw = nil
+	case []byte:
+		j.raw = v
+	case string:
+		j.raw = []byte(v)
+	default:
+		return fmt.Errorf("cannot scan %T into testJSONMarshaler", src)
+	}
+
+	return nil
 }
 
 func TestToValue(t *testing.T) {
@@ -318,6 +369,18 @@ func TestToValue(t *testing.T) {
 			name: xtest.CurrentFileLine(),
 			src:  []string{"test"},
 			dst:  value.ListValue(value.TextValue("test")),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  [4]byte{1, 2, 3, 4},
+			dst:  value.BytesValue([]byte{1, 2, 3, 4}),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func(v [4]byte) *[4]byte { return &v }([4]byte{1, 2, 3, 4}),
+			dst:  value.OptionalValue(value.BytesValue([]byte{1, 2, 3, 4})),
 			err:  nil,
 		},
 		{
@@ -637,12 +700,364 @@ func TestToValue(t *testing.T) {
 			dst:  value.NullValue(types.Text),
 			err:  nil,
 		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testString("test"),
+			dst:  value.TextValue("test"),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testString {
+				v := testString("test")
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.TextValue("test")),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testString { return nil }(),
+			dst:  value.NullValue(types.Text),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testInt32(-1234567890),
+			dst:  value.Int32Value(-1234567890),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testInt32 {
+				v := testInt32(-1234567890)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Int32Value(-1234567890)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testInt32 { return nil }(),
+			dst:  value.NullValue(types.Int32),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testUInt32(1234567890),
+			dst:  value.Uint32Value(1234567890),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testUInt32 {
+				v := testUInt32(1234567890)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Uint32Value(1234567890)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testUInt32 { return nil }(),
+			dst:  value.NullValue(types.Uint32),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testBool(true),
+			dst:  value.BoolValue(true),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testBool {
+				v := testBool(true)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.BoolValue(true)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testBool { return nil }(),
+			dst:  value.NullValue(types.Bool),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testInt(42),
+			dst:  value.Int32Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testInt {
+				v := testInt(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Int32Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testInt { return nil }(),
+			dst:  value.NullValue(types.Int32),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testInt8(42),
+			dst:  value.Int8Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testInt8 {
+				v := testInt8(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Int8Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testInt8 { return nil }(),
+			dst:  value.NullValue(types.Int8),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testInt16(42),
+			dst:  value.Int16Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testInt16 {
+				v := testInt16(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Int16Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testInt16 { return nil }(),
+			dst:  value.NullValue(types.Int16),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testInt64(42),
+			dst:  value.Int64Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testInt64 {
+				v := testInt64(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Int64Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testInt64 { return nil }(),
+			dst:  value.NullValue(types.Int64),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testUint(42),
+			dst:  value.Uint32Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testUint {
+				v := testUint(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Uint32Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testUint { return nil }(),
+			dst:  value.NullValue(types.Uint32),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testUint8(42),
+			dst:  value.Uint8Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testUint8 {
+				v := testUint8(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Uint8Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testUint8 { return nil }(),
+			dst:  value.NullValue(types.Uint8),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testUint16(42),
+			dst:  value.Uint16Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testUint16 {
+				v := testUint16(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Uint16Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testUint16 { return nil }(),
+			dst:  value.NullValue(types.Uint16),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testUint64(42),
+			dst:  value.Uint64Value(42),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testUint64 {
+				v := testUint64(42)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.Uint64Value(42)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testUint64 { return nil }(),
+			dst:  value.NullValue(types.Uint64),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testFloat32(3.14),
+			dst:  value.FloatValue(3.14),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testFloat32 {
+				v := testFloat32(3.14)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.FloatValue(3.14)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testFloat32 { return nil }(),
+			dst:  value.NullValue(types.Float),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testFloat64(3.14),
+			dst:  value.DoubleValue(3.14),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testFloat64 {
+				v := testFloat64(3.14)
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.DoubleValue(3.14)),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testFloat64 { return nil }(),
+			dst:  value.NullValue(types.Double),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testBytes([]byte("test")),
+			dst:  value.BytesValue([]byte("test")),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src: func() *testBytes {
+				v := testBytes([]byte("test"))
+
+				return &v
+			}(),
+			dst: value.OptionalValue(value.BytesValue([]byte("test"))),
+			err: nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func() *testBytes { return nil }(),
+			dst:  value.NullValue(types.Bytes),
+			err:  nil,
+		},
+		// json.Marshaler: value — routes to case json.Marshaler in toValue
+		{
+			name: xtest.CurrentFileLine(),
+			src:  testJSONMarshaler{raw: json.RawMessage(`{"a":1,"b":"hello"}`)},
+			dst:  value.JSONValue(`{"a":1,"b":"hello"}`),
+			err:  nil,
+		},
+		// json.Marshaler: pointer — dereferenced, then routes to case json.Marshaler
+		{
+			name: xtest.CurrentFileLine(),
+			src:  &testJSONMarshaler{raw: json.RawMessage(`{"a":1,"b":"hello"}`)},
+			dst:  value.OptionalValue(value.JSONValue(`{"a":1,"b":"hello"}`)),
+			err:  nil,
+		},
+		// json.Marshaler: nil pointer — toType must return types.JSON via case json.Marshaler
+		{
+			name: xtest.CurrentFileLine(),
+			src:  (*testJSONMarshaler)(nil),
+			dst:  value.NullValue(types.JSON),
+			err:  nil,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dst, err := toValue(tt.src)
 			if tt.err != nil {
 				require.ErrorIs(t, err, tt.err)
 			} else {
+				require.NoError(t, err)
 				require.Equal(t, tt.dst.Yql(), dst.Yql())
 			}
 		})
@@ -957,7 +1372,7 @@ func asUUIDUsingReflect(v any) (value.Value, bool) {
 			return value.NullValue(types.UUID), false
 		}
 
-		return value.OptionalValue(value.Uuid(*(v.(*uuid.UUID)))), true
+		return value.OptionalValue(value.Uuid(*v.(*uuid.UUID))), true
 	}
 
 	return nil, false
@@ -996,5 +1411,163 @@ func BenchmarkAsUUIDUsingReflect(b *testing.B) {
 		v, ok := asUUIDUsingReflect(srcUUID)
 		require.True(b, ok)
 		require.Equal(b, expUUIDValue, v)
+	}
+}
+
+func TestSQLNullTypes(t *testing.T) {
+	tests := []struct {
+		name     string
+		src      any
+		expected value.Value
+	}{
+		{
+			name:     "NullBool valid",
+			src:      sql.NullBool{Bool: true, Valid: true},
+			expected: value.OptionalValue(value.BoolValue(true)),
+		},
+		{
+			name:     "NullBool invalid",
+			src:      sql.NullBool{Bool: false, Valid: false},
+			expected: value.NullValue(types.Bool),
+		},
+		{
+			name:     "NullFloat64 valid",
+			src:      sql.NullFloat64{Float64: 3.14, Valid: true},
+			expected: value.OptionalValue(value.DoubleValue(3.14)),
+		},
+		{
+			name:     "NullFloat64 invalid",
+			src:      sql.NullFloat64{Float64: 0, Valid: false},
+			expected: value.NullValue(types.Double),
+		},
+		{
+			name:     "NullInt16 valid",
+			src:      sql.NullInt16{Int16: 42, Valid: true},
+			expected: value.OptionalValue(value.Int16Value(42)),
+		},
+		{
+			name:     "NullInt16 invalid",
+			src:      sql.NullInt16{Int16: 0, Valid: false},
+			expected: value.NullValue(types.Int16),
+		},
+		{
+			name:     "NullInt32 valid",
+			src:      sql.NullInt32{Int32: 42, Valid: true},
+			expected: value.OptionalValue(value.Int32Value(42)),
+		},
+		{
+			name:     "NullInt32 invalid",
+			src:      sql.NullInt32{Int32: 0, Valid: false},
+			expected: value.NullValue(types.Int32),
+		},
+		{
+			name:     "NullInt64 valid",
+			src:      sql.NullInt64{Int64: 42, Valid: true},
+			expected: value.OptionalValue(value.Int64Value(42)),
+		},
+		{
+			name:     "NullInt64 invalid",
+			src:      sql.NullInt64{Int64: 0, Valid: false},
+			expected: value.NullValue(types.Int64),
+		},
+		{
+			name:     "NullString valid",
+			src:      sql.NullString{String: "hello", Valid: true},
+			expected: value.OptionalValue(value.TextValue("hello")),
+		},
+		{
+			name:     "NullString invalid",
+			src:      sql.NullString{String: "", Valid: false},
+			expected: value.NullValue(types.Text),
+		},
+		{
+			name:     "NullTime valid",
+			src:      sql.NullTime{Time: time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC), Valid: true},
+			expected: value.OptionalValue(value.TimestampValueFromTime(time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC))),
+		},
+		{
+			name:     "NullTime invalid",
+			src:      sql.NullTime{Time: time.Time{}, Valid: false},
+			expected: value.NullValue(types.Timestamp),
+		},
+		{
+			name:     "sql.Null[string] valid",
+			src:      sql.Null[string]{V: "hello", Valid: true},
+			expected: value.OptionalValue(value.TextValue("hello")),
+		},
+		{
+			name:     "sql.Null[string] invalid",
+			src:      sql.Null[string]{V: "", Valid: false},
+			expected: value.NullValue(types.Text),
+		},
+		{
+			name:     "sql.Null[int64] valid",
+			src:      sql.Null[int64]{V: 42, Valid: true},
+			expected: value.OptionalValue(value.Int64Value(42)),
+		},
+		{
+			name:     "sql.Null[int64] invalid",
+			src:      sql.Null[int64]{V: 0, Valid: false},
+			expected: value.NullValue(types.Int64),
+		},
+		{
+			name:     "sql.Null[bool] valid",
+			src:      sql.Null[bool]{V: true, Valid: true},
+			expected: value.OptionalValue(value.BoolValue(true)),
+		},
+		{
+			name:     "sql.Null[bool] invalid",
+			src:      sql.Null[bool]{V: false, Valid: false},
+			expected: value.NullValue(types.Bool),
+		},
+		{
+			name:     "sql.Null[float64] valid",
+			src:      sql.Null[float64]{V: 3.14, Valid: true},
+			expected: value.OptionalValue(value.DoubleValue(3.14)),
+		},
+		{
+			name:     "sql.Null[float64] invalid",
+			src:      sql.Null[float64]{V: 0, Valid: false},
+			expected: value.NullValue(types.Double),
+		},
+		{
+			name:     "sql.Null[time.Time] valid",
+			src:      sql.Null[time.Time]{V: time.Date(2024, 2, 3, 4, 5, 6, 7, time.UTC), Valid: true},
+			expected: value.OptionalValue(value.TimestampValueFromTime(time.Date(2024, 2, 3, 4, 5, 6, 7, time.UTC))),
+		},
+		{
+			name:     "sql.Null[time.Time] invalid",
+			src:      sql.Null[time.Time]{V: time.Time{}, Valid: false},
+			expected: value.NullValue(types.Timestamp),
+		},
+		{
+			name:     "sql.Null[[]byte] valid",
+			src:      sql.Null[[]byte]{V: []byte("abc"), Valid: true},
+			expected: value.OptionalValue(value.BytesValue([]byte("abc"))),
+		},
+		{
+			name:     "sql.Null[[]byte] invalid",
+			src:      sql.Null[[]byte]{V: nil, Valid: false},
+			expected: value.NullValue(types.Bytes),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] valid",
+			src:      sql.Null[uuid.UUID]{V: uuid.UUID{1, 2, 3}, Valid: true},
+			expected: value.OptionalValue(value.Uuid(uuid.UUID{1, 2, 3})),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] invalid",
+			src:      sql.Null[uuid.UUID]{V: uuid.UUID{}, Valid: false},
+			expected: value.NullValue(types.UUID),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := toValue(tt.src)
+			require.NoError(t, err)
+			require.Equal(t, tt.expected.Type(), result.Type())
+			require.Equal(t, tt.expected.Yql(), result.Yql())
+		})
 	}
 }

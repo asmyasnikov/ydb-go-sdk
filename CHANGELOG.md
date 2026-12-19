@@ -1,3 +1,761 @@
+* Added `query.Isolation` levels such as `query.SnapshotRO` for Query Service calls and `DoTx`
+
+## v3.159.9
+* Fixed coordination session methods `CreateSemaphore`, `UpdateSemaphore`, `DeleteSemaphore`, `DescribeSemaphore` and `AcquireSemaphore`, which ignored the status of the server result and did not return an error when the operation failed
+* Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`
+* Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
+* Fixed the type of a NULL `sql.Null[uuid.UUID]` query argument in `database/sql`, which was bound as `Optional<String>` instead of `Optional<Uuid>`
+* Fixed `topictypes.PartitionStats.MaxWriteTimeLag` being always `nil` in the results of `topic.Client.Describe` and `topic.Client.DescribeTopicConsumer`
+* Fixed wrong `WrittenOffsetMin` and `WrittenOffsetMax` values reported to `trace.Topic.OnWriterReceiveResult` (and the `written_offset_min`/`written_offset_max` log fields), which were calculated by comparing written offsets with the minimal sequence number
+* Fixed topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+* Fixed nil pointer dereference panic in `query.WithCommit` execute option when it is applied without a transaction control, for example in `db.Query().Exec(ctx, sql, query.WithCommit())`
+* Fixed `options.WithSessionStopTimeout` of coordination sessions overriding the session start timeout instead of setting the session stop timeout
+* Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
+* Fixed panic in `ScanStruct` of query rows on a struct with an unexported field, unexported fields are skipped now
+* Fixed transactional topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+* Fixed `query.Client.ExecuteScript` not sending operation params (`ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the execute script request
+* Fixed `table.Session.Execute` ignoring `options.WithCommit()` when data queries are executed over the query client (`ydb.WithExecuteDataQueryOverQueryClient(true)`), so transactions were not committed when the option was passed
+* Fixed negative values of the `database.sql.tx` gauge in `metrics`: commit and rollback decremented it even when `trace.DatabaseSQLTxEvents` details were disabled and the transaction begin was not counted
+
+## v3.159.8
+* Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
+
+## v3.159.7
+* Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
+
+## v3.159.6
+* Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
+
+## v3.159.5
+* Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
+
+## v3.159.4
+* Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
+
+## v3.159.3
+* Changed `WithMaxConnections` and strict endpoint preferences to retain channels for previously used endpoints while discovery still lists them. The active set limit still applies to normal endpoint selection. Duplicate discovery entries now count as one candidate per endpoint key even without a limit. `OnBalancerUpdate` now reports additions and removals across all discovered endpoints.
+* When discovery lists multiple addresses for the same node, direct topic writes can keep retrying if the selected address is unavailable, even while another address for that node is reachable.
+
+## v3.159.2
+* Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.
+
+## v3.159.1
+* Fixed redundant compression of topic writer messages by reusing the cached encoded payload
+
+## v3.159.0
+* Added automatic long polling for endpoint discovery when supported by the server. A local poll deadline clears bans and keeps the current snapshot
+* Changed `OnBalancerUpdate` to start after the balancer publishes a snapshot. Rejected updates no longer change `driver.balancer.endpoints` or increment `driver.balancer.updates`
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Deferred channel creation for endpoints excluded by a strict balancing policy until a caller requests the node by ID
+* Changed pooled channels to use `grpc.NewClient`. Pooled channels, including those used by `Driver.Discovery()`, ignore blocking dial options such as `grpc.WithBlock`. Initial and background discovery by the balancer and username/password login still use `grpc.DialContext`
+* Changed endpoint bans to be local to each balancer. When `WithMaxConnections` limits the active set, the balancer tries to replace a banned node using the last discovery response. Bans no longer trigger discovery. Drivers created with `Driver.With` still share gRPC channels and their load counters
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages. An unset or zero TTL previously disabled SDK idle parking and now uses the gRPC idle timeout (30 minutes by default). To keep idle transports open, leave the TTL unset and pass `ydb.With(config.WithGrpcOptions(grpc.WithIdleTimeout(0)))`
+* Added `query.WithStrictSerializableReadWrite` and `query.StrictSerializableReadWriteTxControl`, exposed optional commit timestamps from Query Service transactions and execute results, and added `VirtualTimestamp.Compare` for values from the same Query client
+
+## v3.158.15
+* Fixed nil pointer dereference panic in `ydb.WithCertificate`, `ydb.WithCertificatesFromFile` and `ydb.WithCertificatesFromPem` when they are applied after `ydb.WithTLSConfig` and the TLS config passed to `ydb.WithTLSConfig` has no `RootCAs`
+* Fixed `ydb.WithConnectionString` with a connection string without user info, which dropped static credentials set earlier by `ydb.WithStaticCredentials`, `ydb.WithStaticCredentialsLogin` or `ydb.WithStaticCredentialsPassword`
+
+## v3.158.14
+* Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
+* Fixed lost operation and context errors in Discovery().Discover
+* Fixed duplicate `OnBalancerClusterDiscoveryAttempt` events. `driver.balancer.discoveries` now counts each attempt once, including dial failures
+
+## v3.158.13
+* Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
+* Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
+
+## v3.158.12
+* Fixed corrupted non-ASCII characters in `sugar.KV.Keys` patterns that contain a character class (for example `ключ[12]`), so such patterns matched no keys
+* Fixed panic `reflect.Value.Bytes of unaddressable byte array` in `database/sql` query arguments of a byte array type (for example `[32]byte`), which are now bound as `String` like byte slices
+
+## v3.158.11
+* Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
+
+## v3.158.10
+* Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
+
+## v3.158.9
+* Fixed `Date32` value built from a `time.Time` before the Unix epoch with a non-midnight time of day: it was rounded to the next day (for example `1969-12-31T12:00:00Z` became `1970-01-01`)
+
+## v3.158.8
+* Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
+
+## v3.158.7
+* Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
+
+## v3.158.6
+* Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
+
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
+## v3.158.4
+* Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
+
+## v3.158.3
+* Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
+* Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)
+* Fixed the type of `types.ZeroValue` for a `Dict` type: the value reported the dict value type (for example `Utf8`) instead of `Dict<Int32,Utf8>`
+* Fixed `topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow`, `AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent` and `AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent` sending an unspecified `set_strategy` in the alter topic request, which replaced the auto partitioning strategy of the topic
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
+
+## v3.158.2
+* Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
+
+## v3.158.1
+* Fixed OAuth2 token exchange following redirects and potentially disclosing subject and actor tokens; redirecting token endpoints must be configured with their final URL
+
+## v3.158.0
+* Fixed Query Service response prefetch losing the final row or terminal error when a gRPC interceptor reads ahead, including delivery of buffered statistics on close
+* Added experimental `ydb.WithQueryProtoWireDecoding(bool)` to opt into direct protobuf wire decoding of native and `database/sql` Query Service `FORMAT_VALUE` rows, reducing allocations and using lazy cell and column-name indexes for linear-time wide-row scans while preserving protobuf response metadata for gRPC stream interceptors
+
+## v3.157.5
+* Removed the copy of `topicwriter.Message.Data` into an intermediate growing buffer before compression: `bytes.Reader` and `bytes.Buffer` data is written straight into the compressor, a `strings.Reader` is copied into a presized pooled buffer
+
+## v3.157.4
+* Fixed panic in `decimal.Format` and `decimal.Decimal.String` for a zero value with zero scale
+* Fixed the YQL literal of negative `Decimal` values with an absolute value below 0.1, where the minus sign was written inside the digits (for example `.0000000-5` instead of `-.000000005`)
+
+## v3.157.3
+* Fixed `topic.Client.CommitOffset` retrying commits with an expired non-empty read session ID; it now returns `topicreader.ErrCommitToExpiredSession` while preserving the original operation error, server status, and issues
+
+## v3.157.2
+* Fixed TopicListener callback ordering across partition sessions and cancellation of buffered reads after a forced partition stop
+
+## v3.157.1
+* Changed endpoint selection to compare two random candidates by unfinished RPC count within the best available priority bucket, preserving existing balancer configuration and node affinity
+
+## v3.157.0
+* Fixed topic writer recovery from stalled initialization with a one-minute default attempt timeout and `topicoptions.WithWriterConnectTimeout` to override or disable it; the default backoff reset threshold increases from one to ten minutes
+
+## v3.156.1
+* Reduced custom topic encoder allocations by sharing pools across writers that reuse the same `topicoptions.WithWriterAddEncoder` option.
+
+## v3.156.0
+* Fixed topic multi-writer write cancellation and error reporting during partition splits
+* Changed topic multi-writer initialization to improve startup performance for topics with many partitions
+
+## v3.155.1
+* Fixed resource leaks after failed driver initialization and in nested `Driver.With` calls
+
+## v3.155.0
+* Fixed query result decoding to preserve nested optional values and Pg NULLs
+* Added experimental `query.WithResultFormatArrow(ipc.NewReader, opts...)`, `ydb.WithQueryDefaultResultFormatArrow(ipc.NewReader, opts...)` and `query.WithYdbValue`, preserving the Query Service row and scan APIs without an Arrow Go dependency
+* Reduced allocations in Query Service rows and optional value construction
+
+## v3.154.1
+* Fixed `topicoptions.CreateWithPartitionCountLimit` and `topicoptions.AlterWithPartitionCountLimit` to set the supported maximum active partition count instead of ignored protobuf fields
+* Deprecated `topicoptions.AlterWithPartitionCountLimit` in favor of `topicoptions.AlterWithMaxActivePartitions`
+* Deprecated `topictypes.PartitionSettings.PartitionCountLimit`, which is ignored by YDB and remains zero in topic descriptions
+
+## v3.154.0
+* Fixed decoding and scanning Tagged query results while preserving tags in column metadata and values
+* Fixed decoding of `EmptyList` and `EmptyDict` query results and preservation of explicitly typed empty lists and dictionaries
+* Fixed `TzDate32`, `TzDatetime64` and `TzTimestamp64` query result decoding and scans into `time.Time` and other supported destinations, preserving wide type identity, timezone and microsecond precision
+
+## v3.153.2
+* Added `UncompressedSize` and `CompressedSize` fields to `trace.TopicWriterCompressMessagesDoneInfo` to allow tracking actual bytes written by the topic writer
+* Deprecated `pkg/xtest.SyncedTest`, `MakeSyncedTest`, and their wrapper methods in favor of `testing.T`.
+
+## v3.153.1
+* Fixed `sugar.Embedding` encoding of an empty vector to match `Knn::ToBinaryStringFloat`
+
+## v3.153.0
+* Added `sugar.Embedding` helper to construct `types.Value` with `Bytes` type from slice of numbers
+
+## v3.152.1
+* Fixed topic reader messages retaining compressed payload bytes after their content had been fully read
+
+## v3.152.0
+* Added `topicoptions.WithListenerCheckRetryErrorFunction` to customize the topic listener error retry policy
+* Fixed topic listener recovery, error reporting, closing, and message confirmation after stream failures
+
+## v3.151.5
+* Fixed unrelated ACKs waking blocked topic writer calls with `WithWriterWaitServerAck(true)`
+
+## v3.151.4
+* Fixed a data race when a streaming response contains a YDB operation error: trailers are read only after the underlying gRPC receive returns EOF or an error; stopping on a YDB operation error alone does not deliver trailer callbacks or server close hints
+
+## v3.151.3
+* Fixed query session pool metrics during checkout, session creation and warm-up, retries, and waiting for a session
+* Fixed session invalidation to follow the shared error policy for Query Service and Table API requests executed through Query Service, preserving sessions after gRPC `RESOURCE_EXHAUSTED` and `OUT_OF_RANGE`
+
+## v3.151.2
+* Fixed `HashPartitionChooser` in topic multiwriter (now it works like in Kafka)
+
+## v3.151.1
+* Fixed `database/sql` Query Service requests failing on session creation attempt timeouts while the caller context remained active
+
+## v3.151.0
+* Added the `ydb.query.session.closed` counter with query session pool name and close reason attributes:
+  `pool_idle_timeout`, `pool_graceful_shutdown`, `client_timeout`, `client_cancelled`, `attach_closed`,
+  `transport_error`, `node_shutdown`, `session_shutdown`, `bad_session`, and `session_busy`; bumped the metrics
+  observability-chain version to `ydb-sdk-metrics/0.2.0`
+
+## v3.150.2
+* Fixed query transaction and session result-set streams not being closed when reading the initial result set failed
+
+## v3.150.1
+* Fixed coordination sessions spuriously reconnecting immediately after creation, which could cause non-idempotent operations to fail with `operation status is unknown`
+
+## v3.150.0
+* Added `balancers.WithMaxConnections` to configure a soft limit on the active gRPC connection set; `balancers.WithNodeID` may exceed the limit to preserve node affinity
+
+## v3.149.0
+* Added `balancers.PreferPrimaryPile` and `balancers.PreferPrimaryPileWithFallback` endpoint selection policies
+
+## v3.148.0
+* Refactored balancer configuration into an immutable priority pipeline without changing existing configuration call sites or strict `Prefer*` and `*WithFallback` behavior
+* Prevented temporary errors from banning the only `SingleConn` endpoint; disabling periodic discovery is now rejected for other balancer policies
+
+## v3.147.2
+* Updated ydb-go-genproto and added bridge pile state to discovered endpoint metadata
+
+## v3.147.1
+* Fixed table session not being deleted on the server when `Session.Close` is called with an already canceled or expired context (pool shutdown, expired caller deadline); `DeleteSession` is now sent on a detached context, as the query service session already does
+
+## v3.147.0
+* Added Coordination `DescribeSemaphore` one-shot watch via `options.WithSemaphoreWatch`
+
+## v3.146.3
+* Fixed custom topic decoders registered for the raw codec being ignored; raw decoder overrides are discouraged and will be rejected in a future release
+
+## v3.146.2
+* Fixed server-side gRPC stream errors being incorrectly classified as client-side context cancellation
+
+## v3.146.1
+* Fixed YQL issue logs to preserve the event message and include bounded nested issue details
+
+## v3.146.0
+* Added `ydb.WithDefaultIdempotent(bool)` driver option
+
+## v3.145.1
+* Fixed a TopicListener read buffer credit leak when a batch raced with partition worker shutdown
+* Fixed `WithConnectionTTL` being a no-op and restored parking of idle gRPC connections without preventing removal of nodes missing from Discovery
+
+## v3.145.0
+* Added `topicoptions.WithListenerBufferSizeBytes` option for `TopicListener` to configure the read-ahead buffer size (default 1 MiB, same as topic reader).
+
+## v3.144.6
+* Fixed expired idle sessions being starved behind frequently reused sessions in Table and Query session pools
+
+## v3.144.5
+* Send observability adoption chains (`ydb-sdk-tracing`, `ydb-sdk-metrics`) in `x-ydb-sdk-build-info` only on Discovery, so `.sys/query_sessions.ClientSdkBuildInfo` stays free of telemetry markers
+
+## v3.144.4
+* Changed driver connection metrics to expose `conns` by state and count `conn.banned` events with a counter
+
+## v3.144.3
+* Fixed gRPC connections to cluster nodes removed from Discovery staying open in the connection pool
+* Refactored connection pool lifecycle to reference-counted `Get`/`Put` with balancer-side quarantine
+
+## v3.144.2
+* Fixed `database/sql` reusing a QueryService session after its attach stream closed
+
+## v3.144.1
+* Fixed topic multi-writer initialization failures caused by concurrent partition splits
+
+## v3.144.0
+* Added observability chain tokens `ydb-sdk-tracing/0.1.0` and `ydb-sdk-metrics/0.1.0` to `x-ydb-sdk-build-info` when tracing/metrics adapters are enabled via SDK observability options
+* Removed background connection parking (`connParker`), `conn.lastUsage` tracking and `xsync.LastUsage`
+* Deprecated `WithConnectionTTL`: the option is now a no-op
+
+## v3.143.0
+* Added experimental helper `sugar.NewKVClientBuilder(ctx, db)` to use `YDB` with Redis-like commands: `Get`, `Set`, `Del` and `Keys`.
+
+## v3.142.0
+* Removed intermediate `bytes.Buffer` allocation in topic message decoding: `MultiDecoder.Decode` now returns a streaming reader that releases the underlying decoder back to the pool on EOF/Close, instead of buffering the whole decoded payload into memory before returning.
+* Fixed `CodecRaw` decoder pooling resettable inputs: when a caller passed an `io.Reader` that happened to implement `PublicResettableReader`, the raw codec previously stored it in its decoder pool and `Reset()` it on subsequent reads, hijacking caller-owned reader state. The raw codec no longer maintains a pool.
+* Added public package `github.com/ydb-platform/ydb-go-sdk/v3/types` and marked all public API in `github.com/ydb-platform/ydb-go-sdk/v3/table/types` as deprecated
+* Propagated the call-level `trace.Query` in `db.Query().{Do,DoTx}(..., query.WithTrace(&tracer))`
+
+## v3.141.3
+* Deprecated `query.WithConcurrentResultSets`: the option is now a no-op; `Client.Query` always enables concurrent result sets internally because it materializes the full response. Session, transaction, and other streaming paths always send `concurrent_result_sets=false`
+
+## v3.141.2
+* Option `table.WithIdempotent()` allowed single optional `bool` argument now 
+
+## v3.141.1
+* Added connection pessimization when creating table or query session fails with `OVERLOADED`, `UNAVAILABLE`, or client-side `context.DeadlineExceeded`
+
+## v3.141.0
+* Added `ydb.WithPrefetchQueryResultParts(n)` connector option and `prefetch_query_result_parts` connection string parameter for the `database/sql` driver to enable `query.WithResponsePartPrefetch` on every query executed over Query Service
+
+## v3.140.2
+* Added `topicwriter.ErrWriterClosed` sentinel error returned by `Writer.Write` when the writer has been closed due to a terminal error or an explicit `Close` call; use `errors.Is` to detect this condition and recreate the writer if needed
+
+## v3.140.1
+* Fixed `Topic().Alter()` consumer alters (`AlterConsumerWithImportant`, `AlterConsumerWithReadFrom`, `AlterConsumerWithAttributes`, `AlterConsumerWithAvailabilityPeriod`) silently resetting the consumer's supported-codecs restriction: `set_supported_codecs` is now sent only when `AlterConsumerWithSupportedCodecs` is used
+
+## v3.140.0
+* Added `topicoptions.WithWriterDirectWrite(bool)` and `topicoptions.WithMultiWriterDirectWrite(bool)` options to send topic writes to the node that hosts the target partition, bypassing the topic proxy
+
+## v3.139.8
+* Masked access tokens in topic gRPC debug logs for `UpdateTokenRequest` messages
+
+## v3.139.7
+* Fixed YSON scanning in `TableService` to support both underlying `TextValue` and `BytesValue` wire representations
+* Fixed inverted success/error handling in the `ExampleWriter_Write` doc example for `topicwriter`, which printed `OK` on failure and aborted on success
+* Fixed nil pointer dereference panic in `topicsugar.ProtobufIterator` on the first received message by allocating a concrete protobuf message before unmarshaling
+
+## v3.139.6
+* Fixed panics in built-in trace handlers (`spans`, `log`, and `metrics`) when callback info contains typed-nil interfaces (for example, nil `SessionInfo` or `TxInfo`) or nil context pointers
+
+## v3.139.5
+* Fixed panic and data race in `TopicListener` when partition workers were closed while the read stream still delivered messages: `internal/xsync.UnboundedChan` no longer closes its signal channel on shutdown, stop the read loop before closing partition workers, and ignore routed messages after listener shutdown starts
+
+## v3.139.4
+* Fixed query result stream draining when `Close` is called with a fresh context after `NextResultSet` used a cancelled per-call context while `ExecStats` arrive in later stream parts ([#2187](https://github.com/ydb-platform/ydb-go-sdk/issues/2187))
+* Fixed query result `Close` to succeed when the execute stream is already closed (for example after full iteration or per-call context cancellation), matching `database/sql` expectations and table result close behavior ([#2187](https://github.com/ydb-platform/ydb-go-sdk/issues/2187))
+
+## v3.139.3
+* Fixed connection pessimization when a query `ExecuteQuery` stream ends with gRPC `Canceled` or `context.Canceled` during result drain ([#2186](https://github.com/ydb-platform/ydb-go-sdk/issues/2186))
+
+## v3.139.2
+* Added `label` to `table` `OnDo`/`OnDoTx` metrics (`latency`, `errs`, `attempts`) so that `table.WithLabel` breaks them down by label, consistent with the `query` service metrics
+
+## v3.139.1
+* Added support for session and node shutdown hints on the session attach stream. When a node shutdown hint was received, the balancer pessimized (banned) the connection to that YDB node, so subsequent gRPC calls were routed to other nodes.
+* Deprecated `config.WithDisableOptimisticUnban()` option and `config.Config.DisableOptimisticUnban()` method. Optimistic unban (where a successful gRPC call would immediately unban a banned connection) was disabled for all connections; nodes are now unbanned only after the next background discovery refresh if the node is still present in the discovery response.
+
+## v3.139.0
+* Reworked the `spans` package to follow OpenTelemetry semantic conventions: the emitted span tree now uses `ydb.*` names (`ydb.CreateSession`, `ydb.ExecuteQuery`, `ydb.BeginTransaction`, `ydb.Commit`, `ydb.Rollback`, `ydb.GetSession`, `ydb.Driver.Initialize`, `ydb.RunWithRetry`, `ydb.Try`) and OTel attribute keys (`db.*`, `server.*`, `network.peer.*`, `error.*`) plus YDB-specific `ydb.node.id`, `ydb.node.dc` and `ydb.retry.backoff_ms`. Noisy internal-package spans are suppressed. See [SPANS.md](SPANS.md) for the full span/attribute reference and migration notes
+* Added `trace.Retry.OnRetryAttempt` callback fired once per retry attempt with the attempt number and the backoff duration waited before it; this is what feeds the new `ydb.Try` spans
+* Added an `examples/opentelemetry` example that wires `spans.Adapter` onto the OpenTelemetry Go SDK via [`ydb-go-sdk-otel`](https://github.com/ydb-platform/ydb-go-sdk-otel), with an end-to-end docker-compose stack (OTel Collector / Tempo / Prometheus / Grafana)
+
+## v3.138.4
+* Added `topicoptions.CreateWithMetricsLevel`, `topicoptions.AlterWithSetMetricsLevel`, and `topicoptions.AlterWithResetMetricsLevel` to configure topic metrics level
+* Added `MetricsLevel` field to `topictypes.TopicDescription`
+* Bumped `ydb-go-genproto` to expose the `metrics_level` field on topic create/alter/describe protos
+
+## v3.138.3
+* Fixed panic risks in tracing callbacks by separating error and success paths in `spans`/`metrics` and by making internal pool trace types generic-safe.
+* Fixed `ydb.WithStatsMode*` for `database/sql` silently dropping a previously registered stats callback when called more than once on the same context. Repeated calls now chain callbacks (they fire in registration order) and the effective stats mode is the most detailed one across the chain.
+
+## v3.138.2
+* Added an internal query transaction trace field `WithCommit` for spans and logs
+
+## v3.138.1
+* Moved the trace-generated code in `trace` package from the public API to the internal packages
+  This was a backward-incompatible change, but it had been documented in the [versioning policy](VERSIONING.md)
+
+## v3.138.0
+* Reworked the internal table/query session pool ([#2137](https://github.com/ydb-platform/ydb-go-sdk/issues/2137), [#2163](https://github.com/ydb-platform/ydb-go-sdk/pull/2163)):
+  * semaphore-based concurrency limit instead of an internal wait queue and `index` map;
+  * synchronous session creation in the caller goroutine (no background create goroutine per session slot);
+  * pool statistics are updated less frequently after finishing `internal.Pool.With` call to reduce CPU overhead
+* **Session pool behavior:**
+  * `FIFO` semantics replaced with `LIFO` semantics (read about `LIFO` advantages in [article](https://habr.com/ru/companies/ydb/articles/978444/))
+  * when the pool limit is reached, session pool blocks on a semaphore until a slot is released, instead of registering on an internal wait queue 
+  * `errPoolIsOverflow` is no longer returned from the pool. Client can receive only context errors if context is done and pool cannot get session for work  
+  * `trace.Table.OnPoolWait` callbacks are no longer invoked (the hook remains in the trace API but is unused by the pool)
+  * default create/close timeout has been reduced to 500 msec in order to achieve a faster failure, thus leading to earlier retry and successful call, rather than the default multi-second delay on a cold start or under overload conditions.
+* Added **`WithSessionPoolWarmUpSessions`** driver option: at driver initialization, pre-creates up to `N` sessions in the table client pool and the query **explicit** session pool (`N > 0`; `N <= 0` disables warm-up; default is no warm-up). The configured `N` is stored in pool stats as `WarmUp`; the number of sessions actually created is `min(N, pool limit)`. Driver initialization fails if warm-up session creation fails
+* **Trace/metrics (breaking for custom handlers):**
+  * Added to `trace.{TablePoolStateChangeInfo,QueryPoolChange}` field `Concurrency`
+  * Marked as deprecated fields `Index` and `Wait` in `trace.{TablePoolStateChangeInfo,QueryPoolChange}`  
+
+## v3.137.0
+* Added `topicoptions.WithReaderOnStopPartitionSession` to invoke the user callback when the server stops a partition session on the reader
+
+## v3.136.4
+* Fixed concurrent partition map initialization in topic multiwriter (`topicoptions.WithWriteToManyPartitions`) so `DescribeTopic` setup does not race with an early partition-split callback
+* Fixed topic multiwriter (`topicoptions.WithWriteToManyPartitions`) sequence handling: concurrent writes with automatic sequence numbers serialize assignment with enqueue order, and manual sequence numbers return a client-side ordering error when not strictly increasing for a target partition
+* Fixed topic multiwriter (`topicoptions.WithWriteToManyPartitions`) error handling and shutdown: writes after close now fail, partition-split errors are propagated, sub-writer init errors are race-free, and idle sub-writers are closed correctly
+
+## v3.136.3
+* Fixed passing wait server ack to sub-writers in topicmultiwriter
+
+## v3.136.2
+* Fixed `MultiWriterWithTransaction.Write` to materialize lazy query transactions via `tx.UnLazy` before writing (same as single-partition transactional writer)
+* Fixed `MultiWriterWithTransaction`: pass transaction to each incoming message
+
+## v3.136.1
+* Changed the retry behavior for operation error `TIMEOUT` from non-retryable to conditionally retryable
+* Added public `retry.TypeInstant` enum alias to `retry.TypeNoBackoff`
+
+## v3.136.0
+* The `query.WithResponsePartPrefetch(n)` method has been added to enable the prefetching of parts of query results.
+  By default, this feature is disabled. Prefetching produces the following effects:
+  - One additional goroutine per query.
+  - Approximately 5 allocations per query.
+  - Approximately 200–300 additional bytes per query.
+  However, each query also reduced the execution time by approximately 2 milliseconds.
+
+## v3.135.15
+* `database/sql` driver (no public API changes): `QueryContext` / `Stmt.QueryContext` / `Tx.QueryContext` cancellation propagated through row iteration consistently—the SQL `Rows` adapter retained that context for every `Next`, `NextResultSet`, and column-metadata call, and both Query Service and Table Service backends received it where supported.
+* When using **QueryService** (`ydb.WithQueryService(true)`, default), canceling the query context after starting to read a result set surfaced `context.Canceled` from `(*sql.Rows).Err()` after `Next` stopped, matching typical `database/sql` expectations for context-aware queries.
+* When using **TableService** (`ydb.WithQueryService(false)`), row iteration continued to rely on the table client read path; `Rows.Err()` after cancel could be empty or `io.EOF` once rows were exhausted, rather than the cancellation error.
+* Replaced internal query-client "done" signal channels with `atomic.Bool` to improve performance:
+  * Reduced allocations per query and decreased latency for each query.
+  * Disabled cascading cancellation of all child operations, such as canceling a query on session close or query-client close — YDB server is supposed to cancel query executions on closing sessions.
+
+## v3.135.14
+* Adjusted gRPC client-stream error wrapping to improve topic writer reconnect behavior, ensuring stream teardown races don’t cause server-side gRPC cancellations to be misclassified as purely local context cancellations.
+
+## v3.135.13
+* Optimized the `internal/stack.FunctionID` for decreased allocations and CPU usage
+
+## v3.135.12
+* Optimized the `internal/meta.TraceID` generation of `x-ydb-trace-id` gRPC header
+
+## v3.135.11
+* The `trace.DatabaseSQLConnExecStartInfo.IdleTime` and `trace.DatabaseSQLConnQueryStartInfo.IdleTime` fields have been marked as deprecated and will always be zero from now.
+* Default connection last usage tracking has been changed to "no tracking", with real-time tracking enabled only if a connection's time-to-live (TTL) has been defined.
+* `lastUsage.Start()` has been optimized to replace the `sync.OnceFunc` approach with an atomic.Bool-based one, reducing heap allocations for each query start.
+* Optimized `io.EOF` handling in QueryService result iteration by returning `io.EOF` directly instead of wrapping it with `xerrors.WithStackTrace`, reducing per-query allocations
+
+## v3.135.10
+* Fixed the SDK's `database/sql` driver to consistently map session-invalidating YDB errors to `driver.ErrBadConn` where possible, so `database/sql` can detect and discard bad connections
+
+## v3.135.9
+* Implemented `driver.Validator` on the SDK's `database/sql` driver connection so that `database/sql` discards invalidated sessions before reusing connections from its pool
+* Fixed `query.Session.Begin` to return `BAD_SESSION` immediately for dead lazy-tx sessions instead of silently creating a transaction that would fail on the next server call
+* Fixed `Rollback` to signal `driver.ErrBadConn` to `database/sql` when the session is no longer alive after a rollback, ensuring the dead connection is discarded
+
+## v3.135.8
+* Fixed a race condition in the session pool where canceling a caller's context while a creation goroutine was still running could allow the pool to exceed its size limit
+
+## v3.135.7
+* Fixed `transport/ResourceExhausted` errors with description "trying to send message larger than max" or "received message larger than max" to be treated as non-retryable, so callers get an immediate error instead of repeated retries that cannot succeed
+
+## v3.135.6
+* Added logging for YQL compiler warnings returned via `trace.DriverConnInvokeDoneInfo.Issues` so they become visible in SDK logs (including when `trace.DetailsAll` is enabled), instead of being silently dropped.
+
+## v3.135.5
+* Fixed transactional topic writers with lazy query transactions (`query.WithLazyTx(true)`)
+
+## v3.135.4
+* Fixed query `Execute`/`Query` sometimes returning `context.Canceled` instead of retrying when the session was closed while the gRPC stream was still valid, by using the stream-scoped context when creating the result reader
+
+## v3.135.3
+* Fixed gRPC stream operations (`CloseSend`, `SendMsg`, `RecvMsg`) to check the stream context directly instead of inspecting the error type, so errors from a cancelled stream are no longer misclassified as transport errors
+
+## v3.135.2
+* Fixed closing idle sessions from the session pool when the `Close` context is already cancelled
+
+## v3.135.1
+* Fixed `database/sql` query service transactions to map connection-related errors to `driver.ErrBadConn` (begin, commit, rollback, exec, and query) so the pool can discard bad connections
+
+## v3.135.0
+* Added `topicoptions.WithWriterErrOnQueueFull(bool)` option for topic writer to make `Write` return `topicwriter.ErrQueueLimitExceed` immediately when the internal queue is full, instead of blocking. Useful for preventing OOM when the writer cannot keep up with produced messages.
+* Un-deprecated `topicwriter.ErrQueueLimitExceed`: it is returned by `Write` when a writer is created with `topicoptions.WithWriterErrOnQueueFull(true)` and the internal queue is full.
+
+## v3.134.2
+* Fixed `table.Session.Execute` ignoring `options.WithCommit()` so transactions were not committed when the option was passed
+
+## v3.134.1
+* Changed multi-partition topic writer (`topicoptions.WithWriteToManyPartitions`) so `Write` and `Flush` block until internal initialization completes, consistent with single-partition writers
+
+## v3.134.0
+* Fixed `sugar.RemoveRecursive()` for directories containing external data sources or external tables
+* Added `table.DescribeExternalDataSource()` and `table.DescribeExternalTable()` methods for describing external data sources and external tables
+
+## v3.133.1
+* Added `TopicListener.ReadSessionID()` getter
+
+## v3.133.0
+* Added `ydb.WithIssuesHandler` context option for surfacing YDB `QueryService` issues to `database/sql` callers
+
+## v3.132.0
+* Added `topic.Client.CommitOffset()` method for committing a consumer offset without an active read session
+* Added `topicreader.Reader.ReadSessionID()` method for obtaining the current read session identifier
+
+## v3.131.0
+* Added `ydb.WithStatsModeBasic`, `ydb.WithStatsModeFull`, `ydb.WithStatsModeProfile` context options for collecting query statistics via `database/sql`
+
+## v3.130.0
+* Changed default for `database/sql` driver from `TABLE` service to `QUERY` service
+* Added `__ydb_partition_key` metadata key to messages for topic writer to store the key used to choose the partition
+
+## v3.129.0
+* Added `config.WithBuildInfo` option to append child frameworks to `x-ydb-sdk-build-info` header for all API requests
+* Automatically added (if used) `database/sql` framework to `x-ydb-sdk-build-info` header
+
+## v3.128.4
+* Fixed panic when topic writer is closed unexpectedly
+
+## v3.128.3
+* Fixed panic and `unsupported type` error when passing a nil pointer to a `json.Marshaler`-implementing type as a `database/sql` query parameter (`toType` now handles `json.Marshaler` and returns `types.JSON`, matching the existing `toValue` behaviour)
+* Supported pool of decoders, which implement ResettableReader interface
+
+## v3.128.2
+* Downgraded direct dependency `google.golang.org/grpc` to v1.78.0
+
+## v3.128.1
+* Fixed `go_query_mode` / `query_mode` DSN parameters for table-backed modes (`data`, `scan`, `scheme`, `scripting`) to select the TABLE processor so the default query mode applies
+* Fixed a bug where the topic writer was not able to resend messages when the partition was split
+
+## v3.128.0
+* New options for topicwriter:
+  - `WithProducerIDPrefix`
+  - `WithPartitioningKeyHasher`
+  - `WithPartitionChooserStrategy`
+  - `WithCustomPartitionChooser`
+  - `WithWriterIdleTimeout`
+  - `WithWriterPartitionByKey`
+  - `WithWriterPartitionByPartitionID`
+
+## v3.127.7
+* Added pessimization of connection to YDB node when `OVERLOADED` operation error is returned on `CreateSession` request for exclude next `CreateSession` calls on overloaded nodes
+
+## v3.127.6
+* Added `pkg/xslices.Subtract` helper for subtract elements from source slice with order preservation
+
+## v3.127.5
+* Fixed a bug in `ydb.WithNumericArgs` where the `-- origin query with numeric args replacement` comment was incorrectly prepended even when no `$N` placeholders were replaced in the query
+* Fixed a bug where combining `ydb.WithPositionalArgs` and `ydb.WithNumericArgs` caused `ErrInconsistentArgs` when the query contained no `?` placeholders — `PositionalArgs` now passes args through unchanged when it has nothing to bind, regardless of registration order
+
+## v3.127.4
+* Stopped tracing `SessionDelete` in `tableService` spans adapter (no value for observability)
+
+## v3.127.3
+* Fixed a bug where sessions were not removed from the pool on context errors (`context.Canceled`, `context.DeadlineExceeded`), which caused `SESSION_BUSY` errors when the server-side query was still in progress
+* Added CHANGELOG.md update requirements to AGENTS.md to ensure pull requests include user-facing change descriptions
+
+## v3.127.2
+* Added `table/types.{TypeTimestamp64,TypeDatetime64}` constants (primitive type IDs)
+* Topic reader: improved concurrency call errors
+
+## v3.127.1
+* Added `endpoint` (`node_id`, `address`, `location`) to topic writer init stream logs
+
+## v3.127.0
+* Changed behaviour of `table.Client` and `query.Client` internal session pool. When `ydb.WithPreferredNodeID` is set and there is no idle session on preferred node, the pool closes most idle session to create a new one on the preferred node
+* Fixed a bug when sometimes in cases of context cancellation returner error was not `errors.Is(err, context.Canceled)`
+
+## v3.126.5
+* Invoke `OnWriterReceiveResult` trace callback when topic writer receives ack from server (enables client-side logging for sync write diagnostics)
+* Added `ydb.WithCommitTxContext(ctx)` to request commit along with query execution in database/sql transactions
+
+## v3.126.4
+* Fixed a bug where the `internal/value.Any()` method was prematurely converting `*decimalValue` to `decimal.Decimal`, preventing users from implementing custom scanners that need to work with the underlying YDB value type.
+
+## v3.126.3
+* Allowed `TxControl` in `database/sql` transaction execution when TxControl equals TxControl on BeginTx
+
+## v3.126.2
+* Added support for custom types derived from primitive types in `database/sql` driver
+
+## v3.126.1
+* Added check `CommitTx` flag in `query.TxControl` on `db.Query().{Exec,Query,QueryResultSet,QueryRow}` calls before execution
+
+## v3.126.0
+* Added `query.WithLazyTx(bool)` option for `query.Client.DoTx` calls to enable/disable lazy transactions per operation
+* Added `retry.WithLazyTx(bool)` option for `retry.DoTx` calls to enable/disable lazy transactions for database/sql
+
+## v3.125.4
+* Added support for `GlobalUniqueIndex` type in `table/options.IndexDescription`
+
+## v3.125.3
+* Added optimized helper methods for efficient `[]byte` → `string` conversions in `JSON` and `JSONDocument` types.
+
+## v3.125.2
+* Added public named errors `query.{ErrNoRows,ErrMoreThanOneRow,ErrMoreThanOneResultSet,ErrNoResultSets}` in the `query` package
+
+## v3.125.1
+* Renamed `ydb_go_sdk_ydb_table_pool_node_hint_miss` and `ydb_go_sdk_ydb_query_pool_node_hint_miss` metrics to
+`ydb_go_sdk_ydb_table_pool_node_hint` and `ydb_go_sdk_ydb_query_pool_node_hint`. Added `hit` label for them to
+distinguish between hits and misses
+* Bumped `golang.org/x/net` from 0.35.0 to 0.38.0
+
+## v3.125.0
+* Added `WithConcurrentResultSets` option for `db.Query().Query()`
+* Added `DefaultValue` field to `table/options.Column` struct
+
+## v3.124.1
+* Fixed bug with incorrect conversion of `time.Duration` to `Interval64`, which was previously using nanoseconds instead of microseconds
+
+## v3.124.0
+* Fixed UUID scanning with `database/sql` when using types implementing `sql.Scanner` interface (like `uuid.UUID`)
+
+## v3.123.1
+* Fixed `pool.getItem()` panics, if unable to give session for preferred node ID
+
+## v3.123.0
+* Moved `internal/decimal` package to `pkg/decimal` for public usage
+
+## v3.122.0
+* Added `trace.NodeHintInfo` field for OnPoolGet trace callback which stores info for node hint misses
+* Added `ydb_go_sdk_ydb_table_pool_node_hint_miss` and `ydb_go_sdk_ydb_query_pool_node_hint_miss` metrics for node hint misses
+
+## v3.121.1
+* Added support for `Timestamp64` type in `value.Any` converter
+* Masked the sensitive credential data in the connection string (DSN, data source name) from error messages for security reasons
+* Fixed issue with topic offsets update in transactions
+
+## v3.121.0
+* Changed internal pprof label to pyroscope supported format
+* Added `query.ImplicitTxControl()` transaction control (the same as `query.NoTx()` and `query.EmptyTxControl()`). See more about implicit transactions on [ydb.tech](https://ydb.tech/docs/en/concepts/transactions?version=v25.2#implicit)
+* Added `SnapshotReadWrite` isolation mode support to `database/sql` driver using `sql.TxOptions{Isolation: sql.LevelSnapshot, ReadOnly: false}`
+* Moved `internal/ratelimiter/options` to `ratelimiter/options` for public usage
+
+## v3.120.0
+* Added support of `SnapshotReadWrite` isolation mode into query and table clients
+
+## v3.119.0
+* Made error "Request exceeded a limit on the number of schema operations, try again later" retryable
+* Fixed deadlock in `Endpoint.String()` method
+* Added the `AvailabilityPeriod` to the Consumer type in topics
+
+## v3.118.3
+* Fixed `context` checking in `ydb.Open`
+
+## v3.118.2
+* Fixed checking GRPC transport error in `discovery`
+
+## v3.118.1
+* Fixed connection timeout issue in topics writer
+* Supported `sql.Null*` from `database/sql` as query params in `toValue` func
+
+## v3.118.0
+* Added support for nullable `Date32`, `Datetime64`, `Timestamp64`, and `Interval64` types in the `optional` parameter builder
+* Added method `query.WithIssuesHandler` to get query issues
+
+## v3.117.2
+* Added support for `Result.RowsAffected()` for YDB `database/sql` driver
+* Upgraded minimal version of Go to 1.23.9
+* Fixed race in `readerReconnector`
+
+## v3.117.1
+* Fixed scan a column of type `Decimal(precision,scale)` into a struct field of type `types.Decimal{}` using `ScanStruct()`
+* Fixed race in integration test `TestTopicWriterLogMessagesWithoutData`
+* Fixed traces handling in `topic.Reader`
+
+## v3.117.0
+* Fixed `conn/pool.Get()` behaviour for YDB databases with public IPs. Bug was introduced in v3.116.2
+* Added helper methods `log.WithFields` and `log.FieldsFromContext` for working with structured logging fields via context.
+  These methods allow adding custom fields to the context, which are later extracted by the logger.
+
+## v3.116.4
+* Fixed error handling in `internaltopicreader.addOnTransactionCompletedHandler`
+
+## v3.116.3
+* Default grpc message size adjusted to the server's defaults
+
+## v3.116.2
+* Fixed grpc connections leak on reused node IP
+
+## v3.116.1
+* Fixed an issue where `topic.UpdateOffsetsInTransaction` was executed on a node different from the one where the transaction was running, which could lead to the error "Database coordinators are unavailable"
+
+## v3.116.0
+* Added experimental support for query results in `Apache Arrow`
+* Fix flaky unit test TestUnboundedChanContextTimeout
+
+## v3.115.7
+* Added support for `PartitionBy` in `DescribeTable` results
+
+## v3.115.6
+* Fixed context cancellation issues in the `QueryService` stream results
+
+## v3.115.5
+* Fixed error logging in `topic.UpdateOffsetsInTransaction`
+
+## v3.115.4
+*  Supported reusing one IP address and host name after nodes restart
+
+## v3.115.3
+* Fixed error catching in `retry.DoTxWithResult`
+
+## v3.115.2
+* Fixed bug with wrong literal YQL representation for signed integer YDB types
+
+## v3.115.1
+* Added `ydb.Param.Range()` range iterator
+
+## v3.115.0
+* Added public package `pkg/xtest` with test helpers
+
+## v3.114.1
+* Fixed depth for `pkg/xerrors.WithStackTrace()` error
+
+## v3.114.0
+* Added public packages:
+  - `pkg/xerrors` - helpers for wrap errors with stacktrace and join errors
+  - `pkg/xslices` - helpers for work with slices
+  - `pkg/xstring` - helpers for work with strings
+* Added `table.Client.DescribeTable()` helper method
+* Added `table/types/IsNull()` and `table/types/Unwrap()` methods for work with optional values
+
+## v3.113.6
+* Removed experimental label from `retry.DoWithResult` and `retry.DoTxWithResult`
+
+## v3.113.5
+* Fixed incorrect string conversion of `Uint64Value` values greater than `int64` max value
+
+## v3.113.4
+* Added original error to `listValue` and `setValue` cast error
+
+## v3.113.3
+* Marked as non-retryable operation error `ABORTED` with internal issue `200509` ("Datashard program size limit exceeded")
+
+## v3.113.2
+* Fixed panic in `database/sql` traces
+
+## v3.113.1
+* Fixed several issues in `database/sql` error handling
+* Improved context management for query result streams.
+
+## v3.113.0
+* Added experimental `config.WithDisableOptimisticUnban` option to disable fast node unban after pessimization
+* Fixed respect start offset from `topicoptions.WithReaderGetPartitionStartOffset` for commit messages
+* Added `query.AllowImplicitSessions()` option for execute queries through `query.Client.{Exec,Query,QueryResultSet,QueryRow}` without explicit sessions
+
+## v3.112.0
+* Added support for the `json.Unmarshaler` interface in the `CastTo` function for use in scanners, such as the `ScanStruct` method
+* Fixed the support of server-side session balancing in `database/sql` driver
+* Added `ydb.WithDisableSessionBalancer()` driver option for disable server-side session balancing on table and query clients
+
+## v3.111.3
+* Fixed session closing in `ydb.WithExecuteDataQueryOverQueryClient(true)` scenario
+
+## v3.111.2
+* Changed discovery and dns resolving log level to DEBUG
+
+## v3.111.1
+* Replaced minimal requirements of `go` from `1.23` to `1.22`
+* Migrated `golangci-lint` to version `v2.1.6`
+
+## v3.111.0
+* Added `sugar.PrintErrorWithoutStack` helper for remove stack records from error string
+* Added `sugar.UnwrapError` helper for unwrap source error to root errors
+
+## v3.110.1
+* Added the ability to send BulkRequest exceeding the GrpcMaxMessageSize
+
+## v3.110.0
+* Added read partitions in parallel for topic listener.
+
+## v3.109.0
+* Added control plane fields for split-merge topics (Create,Alter,Describe)
+
+## v3.108.5
+* Fixed stop topic reader after TLI in transaction
+
+## v3.108.4
+* Removed `experimental` from coordination API
+* Added `WithReaderLogContext`, `WithWriterLogContext` options to topic reader/writer to supply log entries with user context fields
+
+## v3.108.3
+* Fixed handling of zero values for DyNumber
+* Fixed the decimal yql slice bounds out of range
+
+## v3.108.2
+* Bumped dependencies:
+  - `github.com/jonboulle/clockwork` from v0.3.0 to v0.5.0
+  - `google.golang.org/grpc` from v1.62.1 to v1.69.4
+  - `google.golang.org/protobuf` from v1.33.0 to v1.35.1
+  - `github.com/golang-jwt/jwt/v4` from v4.5.0 to v4.5.2 (see security alerts https://github.com/golang-jwt/jwt/security/advisories/GHSA-mh63-6h87-95cp and https://github.com/ydb-platform/ydb-go-sdk/security/dependabot/45)
+  - `golang.org/x/net` from v0.33.0 to v0.38.0 (see security alert https://github.com/ydb-platform/ydb-go-sdk/security/dependabot/59)
+  - `golang.org/x/crypto` from 0.31.0 to 0.36.0 (see security alerts https://github.com/ydb-platform/ydb-go-sdk/security/dependabot/56 and https://github.com/ydb-platform/ydb-go-sdk/security/dependabot/52)
+  - `golang.org/x/sync` from v0.10.0 to v0.12.0
+  - `golang.org/x/sys` from v0.28.0 to v0.31.0
+  - `golang.org/x/text` from v0.21.0 to v0.23.0
+
 ## v3.108.1
 * Supported `json.Marshaller` query parameter in `database/sql` driver
 
@@ -18,7 +776,7 @@
 * Removed delay before send commit in sync mode of a topic reader
 
 ## v3.105.2
-* Improved the `ydb.WithSessionPoolSessionUsageLimit` option for allow `time.Duration` as argument type for limit max session time to live since create time 
+* Improved the `ydb.WithSessionPoolSessionUsageLimit` option for allow `time.Duration` as argument type for limit max session time to live since create time
 
 ## v3.105.1
 * Changed the gRPC DNS balancer policy to `round_robin` for internal `discovery/ListEndpoints` call (reverted v3.90.2 changes)
@@ -41,7 +799,7 @@
 * Fixed bug with session query latency metric collector
 
 ## v3.104.3
-* Changed argument types in `table.Client.ReadRows` to public types for compatibility with mock-generation 
+* Changed argument types in `table.Client.ReadRows` to public types for compatibility with mock-generation
 
 ## v3.104.2
 * Added bindings options into `ydb.ParamsFromMap` for bind wide time types
@@ -60,10 +818,10 @@
 * Supported wide `Date32`, `Datetime64` and `Timestamp64` types
 
 ## v3.101.4
-* Switched internal type of result `ydb.Driver.Query()` from `*internal/query.Client` to `query.Client` interface 
+* Switched internal type of result `ydb.Driver.Query()` from `*internal/query.Client` to `query.Client` interface
 
 ## v3.101.3
-* Added `query.TransactionActor` type alias to `query.TxActor` for compatibility with `table.Client` API's 
+* Added `query.TransactionActor` type alias to `query.TxActor` for compatibility with `table.Client` API's
 * Removed comment `experimental` from `ydb.ParamsBuilder` and `ydb.ParamsFromMap`
 * Fixed panic on closing `internal/query/sessionCore.done` channel twice
 * Fixed hangup when try to send batch of messages with size more, then grpc limits from topic writer internals
@@ -101,7 +859,7 @@
 * Added virtualtimestamps field to cdc description
 
 ## v3.99.10
-* Returned legacy behaviour for interpret as `time.Time` YDB types `Date`, `Datetime` and `Timestamp` 
+* Returned legacy behaviour for interpret as `time.Time` YDB types `Date`, `Datetime` and `Timestamp`
 
 ## v3.99.9
 * Fixed broken compatibility `database/sql` driver which worked on query engine (usnig `ydb.WithQueryService(true)` connector option):
@@ -121,7 +879,7 @@
 
 ## v3.99.5
 * Fixed error `Empty query text` using prepared statements and `ydb.WithExecuteDataQueryOverQueryClient(true)` option
-* Prepared statements always send query text on Execute call from now (previous behaviour - send query ID)  
+* Prepared statements always send query text on Execute call from now (previous behaviour - send query ID)
 * Prevented create decoder instance until start read a message from topics
 
 ## v3.99.4
@@ -146,8 +904,8 @@
   - `github.com/golang-jwt/jwt/v4` from v4.4.1 to v4.5.0
 
 ## v3.99.0
-* Added `ydb.WithExecuteDataQueryOverQueryClient(bool)` option to execute data queries from table service 
-  client using query client API. Using this option you can execute queries from legacy table service client 
+* Added `ydb.WithExecuteDataQueryOverQueryClient(bool)` option to execute data queries from table service
+  client using query client API. Using this option you can execute queries from legacy table service client
   through `table.Session.Execute` using internal query client API without limitation of 1000 rows in response.
   Be careful: an OOM problem may happen because bigger result requires more memory
 
@@ -161,7 +919,7 @@
 * Fixed broken metric `ydb_go_sdk_ydb_database_sql_conns`
 
 ## v3.96.1
-* Fixed drop session from pool unnecessary in query service 
+* Fixed drop session from pool unnecessary in query service
 
 ## v3.96.0
 * Supported of list, set and struct for unmarshall using `sugar.Unmarshall...`
@@ -177,14 +935,14 @@
 * Fixed an error in logging session deletion events
 
 ## v3.95.3
-* Supported of `database/sql/driver.Valuer` interfaces for params which passed to query using sql driver 
+* Supported of `database/sql/driver.Valuer` interfaces for params which passed to query using sql driver
 * Exposed `credentials/credentials.OAuth2Config` OAuth2 config
 
 ## v3.95.2
 * Fixed panic on multiple closing driver
 
 ## v3.95.1
-* Added alias from `ydb.WithFakeTx(ydb.ScriptingQueryMode)` to `ydb.WithFakeTx(ydb.QueryExecuteQueryMode)` for compatibility with legacy code   
+* Added alias from `ydb.WithFakeTx(ydb.ScriptingQueryMode)` to `ydb.WithFakeTx(ydb.QueryExecuteQueryMode)` for compatibility with legacy code
 
 ## v3.95.0
 * Added implementation of `database/sql` driver over query service client
@@ -200,7 +958,7 @@
 
 ## v3.93.2
 * Removed experimental helper `ydb.MustParamsFromMap`
-* Changed result of experimental helper `ydb.ParamsFromMap` from tuple <`params.Parameters`, `error`> to `params.Parameters` only 
+* Changed result of experimental helper `ydb.ParamsFromMap` from tuple <`params.Parameters`, `error`> to `params.Parameters` only
 
 ## v3.93.1
 * Published `query.ExecuteOption` as alias to `internal/query/options.Execute`
@@ -228,7 +986,7 @@
 ## v3.92.1
 * Added `sugar.WithUserPassword(user,password)` option for `sugar.DSN()` helper
 * Added `sugar.WithSecure(bool)` option for `sugar.DSN()` helper
-* Small breaking change: `sugar.DSN` have only two required parameters (endpoint and database) from now on. 
+* Small breaking change: `sugar.DSN` have only two required parameters (endpoint and database) from now on.
   Third parameter `secure` must be passed as option `sugar.WithSecure(bool)`
 
 ## v3.92.0
@@ -243,14 +1001,14 @@
 * Set the `pick_first` balancer for short-lived grpc connection inside ydb cluster discovery attempt
 
 ## v3.90.1
-* Small broken change: added method `ID()` into `spans.Span` interface (need to implement in adapter) 
+* Small broken change: added method `ID()` into `spans.Span` interface (need to implement in adapter)
 * Fixed traceparent header for tracing grpc requests
 
 ## v3.90.0
 * Fixed closing of child driver with shared balancer
 
 ## v3.89.6
-* Refactored `database/sql` driver internals for query-service client support in the future 
+* Refactored `database/sql` driver internals for query-service client support in the future
 
 ## v3.89.5
 * Fixed nil pointer dereference in metabalancer initialization

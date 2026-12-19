@@ -1,6 +1,7 @@
 package options
 
 import (
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
@@ -14,6 +15,7 @@ var (
 	_ DoTxOption = RetryOptionsOption(nil)
 	_ DoTxOption = TraceOption{}
 	_ DoTxOption = doTxSettingsOption{}
+	_ DoTxOption = lazyTxOption{}
 )
 
 type (
@@ -24,6 +26,7 @@ type (
 	doSettings struct {
 		retryOpts []retry.Option
 		trace     *trace.Query
+		callTrace *trace.Query
 		label     string
 	}
 
@@ -33,11 +36,16 @@ type (
 
 	doTxSettings struct {
 		doSettings
+
 		txSettings tx.Settings
+		lazyTx     *bool
 	}
 
 	RetryOptionsOption []retry.Option
-	TraceOption        struct {
+	lazyTxOption       struct {
+		lazyTx bool
+	}
+	TraceOption struct {
 		t *trace.Query
 	}
 	doTxSettingsOption struct {
@@ -69,6 +77,10 @@ func (s *doSettings) Trace() *trace.Query {
 	return s.trace
 }
 
+func (s *doSettings) CallTrace() *trace.Query {
+	return s.callTrace
+}
+
 func (s *doSettings) RetryOpts() []retry.Option {
 	return s.retryOpts
 }
@@ -81,8 +93,13 @@ func (s *doTxSettings) TxSettings() tx.Settings {
 	return s.txSettings
 }
 
+func (s *doTxSettings) LazyTx() *bool {
+	return s.lazyTx
+}
+
 func (opt TraceOption) applyDoOption(s *doSettings) {
-	s.trace = s.trace.Compose(opt.t)
+	s.trace = gtrace.Compose(s.trace, opt.t)
+	s.callTrace = gtrace.Compose(s.callTrace, opt.t)
 }
 
 func (opt TraceOption) applyDoTxOption(s *doTxSettings) {
@@ -101,12 +118,29 @@ func (opt doTxSettingsOption) applyDoTxOption(opts *doTxSettings) {
 	opts.txSettings = opt.txSettings
 }
 
+func (opt lazyTxOption) applyDoTxOption(opts *doTxSettings) {
+	opts.lazyTx = &opt.lazyTx
+}
+
 func WithTxSettings(txSettings tx.Settings) doTxSettingsOption {
 	return doTxSettingsOption{txSettings: txSettings}
 }
 
-func WithIdempotent() RetryOptionsOption {
-	return []retry.Option{retry.WithIdempotent(true)}
+func WithLazyTx(lazyTx bool) lazyTxOption {
+	return lazyTxOption{lazyTx: lazyTx}
+}
+
+func WithIdempotent(bb ...bool) RetryOptionsOption {
+	idempotent := true
+	switch len(bb) {
+	case 0:
+	case 1:
+		idempotent = bb[0]
+	default:
+		panic("only one bool arg allowed")
+	}
+
+	return []retry.Option{retry.WithIdempotent(idempotent)}
 }
 
 func WithLabel(lbl string) LabelOption {
@@ -124,7 +158,7 @@ func WithRetryBudget(b budget.Budget) RetryOptionsOption {
 func ParseDoOpts(t *trace.Query, opts ...DoOption) (s *doSettings) {
 	s = &doSettings{
 		trace: t,
-		label: "undefined",
+		label: defaultLabel,
 	}
 
 	for _, opt := range opts {

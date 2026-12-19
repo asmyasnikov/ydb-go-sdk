@@ -1,10 +1,13 @@
 package options
 
 import (
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stats"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
@@ -18,6 +21,8 @@ var (
 	_ Execute = syntaxOption(0)
 	_ Execute = statsModeOption{}
 	_ Execute = execModeOption(0)
+	_ Execute = responsePartPrefetch(0)
+	_ Execute = nopOption{}
 )
 
 type (
@@ -33,17 +38,24 @@ type (
 
 	// executeSettings is a holder for execute settings
 	executeSettings struct {
-		syntax                 Syntax
-		params                 params.Parameters
-		execMode               ExecMode
-		statsMode              StatsMode
-		resourcePool           string
-		statsCallback          func(queryStats stats.QueryStats)
-		callOptions            []grpc.CallOption
-		txControl              *tx.Control
-		retryOptions           []retry.Option
-		responsePartLimitBytes int64
-		label                  string
+		syntax                  Syntax
+		params                  params.Parameters
+		execMode                ExecMode
+		statsMode               StatsMode
+		resourcePool            string
+		statsCallback           func(queryStats stats.QueryStats)
+		commitTimestampCallback func(*querytimestamp.VirtualTimestamp)
+		callOptions             []grpc.CallOption
+		txControl               *tx.Control
+		userProvidedTxControl   bool // track if user explicitly provided TxControl
+		retryOptions            []retry.Option
+		issueCallback           func(issues []*Ydb_Issue.IssueMessage)
+		responsePartLimitBytes  int64
+		label                   string
+		// responsePartPrefetch is how many stream parts to read ahead of the
+		// consumer (0 disables prefetch and is the default).
+		responsePartPrefetch int
+		arrowDecoder         arrow.Decoder
 	}
 
 	// Execute is an interface for execute method options
@@ -62,7 +74,8 @@ type (
 	parametersOption  struct {
 		params params.Parameters
 	}
-	txControlOption tx.Control
+	TxControlOption tx.Control
+	txControlOption = TxControlOption
 	syntaxOption    = Syntax
 	statsModeOption struct {
 		mode     StatsMode
@@ -70,6 +83,12 @@ type (
 	}
 	execModeOption         = ExecMode
 	responsePartLimitBytes int64
+	issuesOption           struct {
+		callback func([]*Ydb_Issue.IssueMessage)
+	}
+	commitTimestampOption func(*querytimestamp.VirtualTimestamp)
+	responsePartPrefetch  int
+	nopOption             struct{}
 )
 
 func (poolID resourcePool) applyExecuteOption(s *executeSettings) {
@@ -80,16 +99,37 @@ func (s *executeSettings) RetryOpts() []retry.Option {
 	return s.retryOptions
 }
 
+func (s *executeSettings) IssuesOpts() func([]*Ydb_Issue.IssueMessage) {
+	return s.issueCallback
+}
+
 func (s *executeSettings) StatsCallback() func(stats.QueryStats) {
 	return s.statsCallback
 }
 
+func (s *executeSettings) CommitTimestampCallback() func(*querytimestamp.VirtualTimestamp) {
+	return s.commitTimestampCallback
+}
+
+func (callback commitTimestampOption) applyExecuteOption(s *executeSettings) {
+	s.commitTimestampCallback = callback
+}
+
+func WithCommitTimestamp(callback func(*querytimestamp.VirtualTimestamp)) Execute {
+	return commitTimestampOption(callback)
+}
+
 func (t txCommitOption) applyExecuteOption(s *executeSettings) {
+	if s.txControl == nil {
+		// query without tx control is executed in implicit transaction, nothing to commit
+		return
+	}
 	s.txControl = tx.WithCommit(s.txControl)
 }
 
 func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
 	s.txControl = (*tx.Control)(txControl)
+	s.userProvidedTxControl = true
 }
 
 func (txControl *txControlOption) thisOptionIsNotForExecuteOnTx() {}
@@ -99,8 +139,9 @@ func (syntax Syntax) applyExecuteOption(s *executeSettings) {
 }
 
 const (
-	SyntaxYQL        = Syntax(Ydb_Query.Syntax_SYNTAX_YQL_V1)
-	SyntaxPostgreSQL = Syntax(Ydb_Query.Syntax_SYNTAX_PG)
+	SyntaxYQL = Syntax(Ydb_Query.Syntax_SYNTAX_YQL_V1)
+	// Keep the legacy enum mapping for public API compatibility.
+	SyntaxPostgreSQL = Syntax(Ydb_Query.Syntax_SYNTAX_PG) //nolint:staticcheck
 )
 
 func (opt parametersOption) applyExecuteOption(s *executeSettings) {
@@ -117,6 +158,14 @@ func (mode StatsMode) applyExecuteOption(s *executeSettings) {
 
 func (mode ExecMode) applyExecuteOption(s *executeSettings) {
 	s.execMode = mode
+}
+
+func (opts issuesOption) applyExecuteOption(s *executeSettings) {
+	s.issueCallback = opts.callback
+}
+
+func (n responsePartPrefetch) applyExecuteOption(s *executeSettings) {
+	s.responsePartPrefetch = int(n)
 }
 
 const (
@@ -140,7 +189,7 @@ func defaultExecuteSettings() executeSettings {
 		statsMode: StatsModeNone,
 		txControl: tx.DefaultTxControl(),
 		params:    &params.Params{},
-		label:     "undefined",
+		label:     defaultLabel,
 	}
 }
 
@@ -192,6 +241,30 @@ func (s *executeSettings) Label() string {
 	return s.label
 }
 
+func (s *executeSettings) ResponsePartPrefetch() int {
+	return s.responsePartPrefetch
+}
+
+func (s *executeSettings) UserProvidedTxControl() bool {
+	return s.userProvidedTxControl
+}
+
+type arrowOption struct {
+	decoder arrow.Decoder
+}
+
+func (opt arrowOption) applyExecuteOption(s *executeSettings) {
+	s.arrowDecoder = opt.decoder
+}
+
+func WithResultFormatArrow(decoder arrow.Decoder) Execute {
+	return arrowOption{decoder: decoder}
+}
+
+func (s *executeSettings) ArrowDecoder() arrow.Decoder {
+	return s.arrowDecoder
+}
+
 func WithParameters(params params.Parameters) parametersOption {
 	return parametersOption{
 		params: params,
@@ -224,6 +297,18 @@ func WithResponsePartLimitSizeBytes(size int64) responsePartLimitBytes {
 	return responsePartLimitBytes(size)
 }
 
+// WithResponsePartPrefetch sets how many ExecuteQuery response parts the client
+// reads ahead of the application on the wire. Values greater than zero enable
+// an internal buffer and a background reader so that gRPC Recv can overlap with
+// work between consumer reads. Zero disables prefetch (the default).
+func WithResponsePartPrefetch(parts int) responsePartPrefetch {
+	if parts <= 0 {
+		parts = 0
+	}
+
+	return responsePartPrefetch(parts)
+}
+
 func (size responsePartLimitBytes) applyExecuteOption(s *executeSettings) {
 	s.responsePartLimitBytes = int64(size)
 }
@@ -244,9 +329,21 @@ func WithStatsMode(mode StatsMode, callback func(stats.QueryStats)) statsModeOpt
 	}
 }
 
+func WithIssuesHandler(callback func(issues []*Ydb_Issue.IssueMessage)) issuesOption {
+	return issuesOption{
+		callback: callback,
+	}
+}
+
 func WithCallOptions(opts ...grpc.CallOption) callOptionsOption {
 	return opts
 }
+
+func Nop() nopOption {
+	return nopOption{}
+}
+
+func (nopOption) applyExecuteOption(*executeSettings) {}
 
 func WithTxControl(txControl *tx.Control) *txControlOption {
 	return (*txControlOption)(txControl)

@@ -4,26 +4,35 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type StreamListenerConfig struct {
+	trace.TopicReaderInfo
+
+	CheckError             topic.PublicCheckErrorRetryFunction
 	BufferSize             int
-	Decoders               topicreadercommon.DecoderMap
+	Decoders               *topicreadercommon.MultiDecoder
 	Selectors              []*topicreadercommon.PublicReadSelector
-	Consumer               string
 	ConnectWithoutConsumer bool
-	readerID               int64
+	Tracer                 *trace.Topic
+
+	retryOptions []retry.Option
+	readerID     int64
 }
 
 func NewStreamListenerConfig() StreamListenerConfig {
 	return StreamListenerConfig{
-		BufferSize: topicreadercommon.DefaultBufferSize,
-		Decoders:   topicreadercommon.NewDecoderMap(),
-		Selectors:  nil,
-		Consumer:   "",
-		readerID:   topicreadercommon.NextReaderID(),
+		BufferSize:      topicreadercommon.DefaultBufferSize,
+		Decoders:        topicreadercommon.NewMultiDecoder(),
+		Selectors:       nil,
+		TopicReaderInfo: trace.TopicReaderInfo{Listener: true},
+		readerID:        topicreadercommon.NextReaderID(),
+		Tracer:          &trace.Topic{},
 	}
 }
 

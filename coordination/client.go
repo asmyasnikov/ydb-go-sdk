@@ -25,8 +25,6 @@ type Client interface {
 	// - call Close on the Session,
 	// - close the Client which the session was created with,
 	// - call any method of the Session until the ErrSessionClosed is returned.
-	//
-	// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 	Session(ctx context.Context, path string, opts ...options.SessionOption) (Session, error)
 }
 
@@ -92,7 +90,14 @@ type Session interface {
 
 	// DescribeSemaphore returns the state of the semaphore.
 	//
-	// This method is idempotent. The client will automatically retry in the case of network or server failure.
+	// Optionally create a one-shot watch with options.WithSemaphoreWatch. The registered oneShotHandler is invoked
+	// at most once, on a dedicated goroutine; after it runs (including on Lost), call DescribeSemaphore again with
+	// WithSemaphoreWatch to restore the subscription (re-subscribing from inside the handler is allowed). See
+	// coordination service docs for watch semantics.
+	//
+	// This method is idempotent. The client will automatically retry in the case of network or server failure until
+	// the describe result is received. An active watch is not automatically restored after stream loss; oneShotHandler
+	// is invoked with SemaphoreWatchEvent.Lost=true instead.
 	DescribeSemaphore(
 		ctx context.Context,
 		name string,

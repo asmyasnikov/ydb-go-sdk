@@ -6,22 +6,20 @@ import (
 	"io"
 	"os"
 	"strconv"
-	"time"
 
-	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/bind"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	internalQuery "github.com/ydb-platform/ydb-go-sdk/v3/internal/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/xquery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/xtable"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
 	"github.com/ydb-platform/ydb-go-sdk/v3/scheme"
@@ -49,15 +47,15 @@ type (
 		disableServerBalancer bool
 		onClose               []func(*Connector)
 
-		clock          clockwork.Clock
-		idleThreshold  time.Duration
-		conns          xsync.Map[uuid.UUID, *Conn]
-		done           chan struct{}
-		trace          *trace.DatabaseSQL
-		traceRetry     *trace.Retry
-		retryBudget    budget.Budget
-		pathNormalizer bind.TablePathPrefix
-		bindings       bind.Bindings
+		clock                clockwork.Clock
+		done                 chan struct{}
+		trace                *trace.DatabaseSQL
+		traceRetry           *trace.Retry
+		composePanicCallback func(e any)
+		retryBudget          budget.Budget
+		defaultIdempotent    bool
+		pathNormalizer       bind.TablePathPrefix
+		bindings             bind.Bindings
 	}
 	ydbDriver interface {
 		Name() string
@@ -87,6 +85,10 @@ func (c *Connector) RetryBudget() budget.Budget {
 	return c.retryBudget
 }
 
+func (c *Connector) DefaultIdempotent() bool {
+	return c.defaultIdempotent
+}
+
 func (c *Connector) Bindings() bind.Bindings {
 	return c.bindings
 }
@@ -112,14 +114,22 @@ func (c *Connector) Open(name string) (driver.Conn, error) {
 	return nil, xerrors.WithStackTrace(driver.ErrSkip)
 }
 
-func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error) { //nolint:funlen
-	onDone := trace.DatabaseSQLOnConnectorConnect(c.Trace(), &ctx,
-		stack.FunctionID("database/sql.(*Connector).Connect", stack.Package("database/sql")),
+func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error) {
+	onDone := gtrace.DatabaseSQLOnConnectorConnect(c.Trace(), &ctx,
+		stack.FunctionID("database/sql.(*Connector).Connect" /*stack.Package("database/sql")*/),
 	)
+
+	if !c.disableServerBalancer {
+		ctx = meta.WithAllowFeatures(ctx, meta.HintSessionBalancer)
+	}
 
 	switch c.processor {
 	case QUERY:
-		s, err := internalQuery.CreateSession(ctx, Ydb_Query_V1.NewQueryServiceClient(c.balancer), c.queryConfig)
+		client := Ydb_Query_V1.NewQueryServiceClient(c.balancer)
+		if c.queryConfig.ProtoWireDecoding() {
+			client = internalQuery.WireQueryClient(client)
+		}
+		s, err := internalQuery.CreateSession(ctx, client, c.queryConfig)
 		defer func() {
 			onDone(s, finalErr)
 		}()
@@ -127,22 +137,12 @@ func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error)
 			return nil, xerrors.WithStackTrace(err)
 		}
 
-		id := uuid.New()
-
 		conn := &Conn{
 			processor: QUERY,
-			cc: xquery.New(ctx, s, append(
-				c.QueryOpts,
-				xquery.WithOnClose(func() {
-					c.conns.Delete(id)
-				}))...,
-			),
+			cc:        xquery.New(s, c.QueryOpts...),
 			ctx:       ctx,
 			connector: c,
-			lastUsage: xsync.NewLastUsage(xsync.WithClock(c.Clock())),
 		}
-
-		c.conns.Set(id, conn)
 
 		return conn, nil
 
@@ -155,21 +155,12 @@ func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error)
 			return nil, xerrors.WithStackTrace(err)
 		}
 
-		id := uuid.New()
-
 		conn := &Conn{
 			processor: TABLE,
-			cc: xtable.New(ctx, c.parent.Scripting(), s, append(c.TableOpts,
-				xtable.WithOnClose(func() {
-					c.conns.Delete(id)
-				}))...,
-			),
+			cc:        xtable.New(c.parent.Scripting(), s, c.TableOpts...),
 			ctx:       ctx,
 			connector: c,
-			lastUsage: xsync.NewLastUsage(xsync.WithClock(c.Clock())),
 		}
-
-		c.conns.Set(id, conn)
 
 		return conn, nil
 	default:
@@ -207,11 +198,13 @@ func Open(
 		balancer:    balancer,
 		queryConfig: queryConfig,
 		processor: func() Engine {
-			if overQueryService, _ := strconv.ParseBool(os.Getenv("YDB_DATABASE_SQL_OVER_QUERY_SERVICE")); overQueryService {
-				return QUERY
+			overQueryService, err := strconv.ParseBool(os.Getenv("YDB_DATABASE_SQL_OVER_QUERY_SERVICE"))
+			if err == nil && !overQueryService {
+				return TABLE
 			}
 
-			return TABLE
+			// default is Query Engine
+			return QUERY
 		}(),
 		clock:          clockwork.NewRealClock(),
 		done:           make(chan struct{}),
@@ -226,31 +219,6 @@ func Open(
 				return nil, err
 			}
 		}
-	}
-
-	if c.idleThreshold > 0 {
-		ctx, cancel := xcontext.WithDone(context.Background(), c.done)
-		go func() {
-			defer cancel()
-			for {
-				idleThresholdTimer := c.clock.NewTimer(c.idleThreshold)
-				select {
-				case <-ctx.Done():
-					idleThresholdTimer.Stop()
-
-					return
-				case <-idleThresholdTimer.Chan():
-					idleThresholdTimer.Stop() // no really need, stop for common style only
-					c.conns.Range(func(_ uuid.UUID, cc *Conn) bool {
-						if c.clock.Since(cc.LastUsage()) > c.idleThreshold {
-							_ = cc.Close()
-						}
-
-						return true
-					})
-				}
-			}
-		}()
 	}
 
 	return c, nil

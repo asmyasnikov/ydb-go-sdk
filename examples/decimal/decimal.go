@@ -12,10 +12,6 @@ type templateConfig struct {
 var writeQuery = template.Must(template.New("fill database").Parse(`
 PRAGMA TablePathPrefix("{{ .TablePathPrefix }}");
 
-DECLARE $decimals AS List<Struct<
-	id: Uint32,
-	value: Decimal(22,9)>>;
-
 REPLACE INTO decimals
 SELECT
 	id,
@@ -28,7 +24,7 @@ PRAGMA TablePathPrefix("{{ .TablePathPrefix }}");
 SELECT value FROM decimals;
 `))
 
-func render(t *template.Template, data interface{}) string {
+func render(t *template.Template, data any) string {
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, data); err != nil {
 		panic(err)

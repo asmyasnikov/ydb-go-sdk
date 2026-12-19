@@ -15,7 +15,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
 func TestRetryModes(t *testing.T) {
@@ -131,7 +131,7 @@ func TestRetryTransportDeadlineExceeded(t *testing.T) {
 			ctx, cancel := xcontext.WithTimeout(context.Background(), time.Hour)
 			err := Retry(ctx, func(ctx context.Context) error {
 				counter++
-				if !(counter < cancelCounterValue) {
+				if counter >= cancelCounterValue {
 					cancel()
 				}
 
@@ -155,7 +155,7 @@ func TestRetryTransportCancelled(t *testing.T) {
 			ctx, cancel := xcontext.WithCancel(context.Background())
 			err := Retry(ctx, func(ctx context.Context) error {
 				counter++
-				if !(counter < cancelCounterValue) {
+				if counter >= cancelCounterValue {
 					cancel()
 				}
 
@@ -189,10 +189,10 @@ func TestRetryWithBudget(t *testing.T) {
 
 type MockPanicCallback struct {
 	called   bool
-	received interface{}
+	received any
 }
 
-func (m *MockPanicCallback) Call(e interface{}) {
+func (m *MockPanicCallback) Call(e any) {
 	m.called = true
 	m.received = e
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
 func TestUnlimitedBudget(t *testing.T) {
@@ -61,7 +61,7 @@ func TestPercent(t *testing.T) {
 			b       = Percent(int(percent * 100))
 			success int
 		)
-		for i := 0; i < total; i++ {
+		for range total {
 			if b.Acquire(ctx) == nil {
 				success++
 			}

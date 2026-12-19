@@ -7,7 +7,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xstring"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 )
 
@@ -42,6 +42,8 @@ func (m NumericArgs) ToYdb(sql string, args ...any) (yql string, newArgs []any, 
 		}
 	}
 
+	replaced := false
+
 	for _, p := range l.parts {
 		switch p := p.(type) {
 		case string:
@@ -61,11 +63,12 @@ func (m NumericArgs) ToYdb(sql string, args ...any) (yql string, newArgs []any, 
 				panic(fmt.Sprintf("unsupported type conversion from %T to table.ParameterOption", val))
 			}
 			buffer.WriteString(val.Name())
+			replaced = true
 		}
 	}
 
 	yql = buffer.String()
-	if len(newArgs) > 0 {
+	if replaced {
 		yql = "-- origin query with numeric args replacement\n" + yql
 	}
 
@@ -109,6 +112,10 @@ func numericArgsStateFn(l *sqlLexer) stateFn {
 				return multilineCommentState
 			}
 		case utf8.RuneError:
+			if width > 0 { // not the end of input: U+FFFD itself or an invalid byte
+				continue
+			}
+
 			if l.pos-l.start > 0 {
 				l.parts = append(l.parts, l.src[l.start:l.pos])
 				l.start = l.pos

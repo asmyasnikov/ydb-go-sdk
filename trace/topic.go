@@ -6,13 +6,10 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 )
 
-// tool gtrace used from ./internal/cmd/gtrace
-
-//go:generate gtrace
-
 type (
 	// Topic specified trace of topic reader client activity.
 	// gtrace:gen
+	// gtrace:out internal/topic/gtrace
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	Topic struct {
 		// TopicReaderCustomerEvents - upper level, on bridge with customer code
@@ -114,6 +111,15 @@ type (
 		OnReaderReadMessages func(TopicReaderReadMessagesStartInfo) func(TopicReaderReadMessagesDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderUnknownGrpcMessage func(OnReadUnknownGrpcMessageInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
+		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderSessionError func(TopicReaderSessionErrorInfo)
 
 		// TopicWriterStreamLifeCycleEvents
 
@@ -148,6 +154,51 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+
+		// TopicListenerEvents
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerStart func(TopicListenerStartInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerInit func(TopicListenerInitStartInfo) func(TopicListenerInitDoneInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerReceiveMessage func(TopicListenerReceiveMessageInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerRouteMessage func(TopicListenerRouteMessageInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerSplitMessage func(TopicListenerSplitMessageInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerError func(TopicListenerErrorInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerClose func(TopicListenerCloseStartInfo) func(TopicListenerCloseDoneInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnPartitionWorkerStart func(TopicPartitionWorkerStartInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnPartitionWorkerProcessMessage func(TopicPartitionWorkerProcessMessageStartInfo) func(
+			TopicPartitionWorkerProcessMessageDoneInfo,
+		)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnPartitionWorkerHandlerCall func(TopicPartitionWorkerHandlerCallStartInfo) func(
+			TopicPartitionWorkerHandlerCallDoneInfo,
+		)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnPartitionWorkerStop func(TopicPartitionWorkerStopStartInfo) func(TopicPartitionWorkerStopDoneInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerSendDataRequest func(TopicListenerSendDataRequestInfo)
+
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnListenerUnknownMessage func(TopicListenerUnknownMessageInfo)
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -161,6 +212,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderStartInfo struct {
+		Context  *context.Context
 		ReaderID int64
 		Consumer string
 		Error    error
@@ -201,11 +253,13 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderSendCommitMessageStartInfo struct {
+		Context     *context.Context
 		CommitsInfo TopicReaderStreamSendCommitMessageStartMessageInfo
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderStreamCommitInfo struct {
+		Context            *context.Context
 		Topic              string
 		PartitionID        int64
 		PartitionSessionID int64
@@ -225,6 +279,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderCommittedNotifyInfo struct {
+		Context            *context.Context
 		ReaderConnectionID string
 		Topic              string
 		PartitionID        int64
@@ -234,12 +289,14 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderErrorInfo struct {
+		Context            *context.Context
 		ReaderConnectionID string
 		Error              error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderSentDataRequestInfo struct {
+		Context                  *context.Context
 		ReaderConnectionID       string
 		RequestBytes             int
 		LocalBufferSizeAfterSent int
@@ -247,6 +304,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReceiveDataResponseStartInfo struct {
+		Context                     *context.Context
 		ReaderConnectionID          string
 		LocalBufferSizeAfterReceive int
 		DataResponse                TopicReaderDataResponseInfo
@@ -263,9 +321,44 @@ type (
 		Error error
 	}
 
+	// TopicReaderInfo identifies a pull reader or a listener.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderInfo struct {
+		Consumer   string
+		ReaderName string
+		Listener   bool
+	}
+
+	// TopicReaderMessagesInfo reports messages accepted into the reader queue or delivered to the application.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderMessagesInfo struct {
+		Reader        TopicReaderInfo
+		Topic         string
+		MessagesCount int
+	}
+
+	// TopicReaderReceivedBytesInfo reports the size of a read response, including data the SDK discards.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderReceivedBytesInfo struct {
+		Reader    TopicReaderInfo
+		BytesSize int
+	}
+
+	// TopicReaderSessionErrorInfo reports a session failure and whether the SDK retries or stops.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderSessionErrorInfo struct {
+		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
+	}
+
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReadMessagesStartInfo struct {
-		RequestContext     *context.Context
+		Context            *context.Context
 		MinCount           int
 		MaxCount           int
 		FreeBufferCapacity int
@@ -285,13 +378,15 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	OnReadUnknownGrpcMessageInfo struct {
+		Context            *context.Context
 		ReaderConnectionID string
 		Error              error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReconnectStartInfo struct {
-		Reason error
+		Context *context.Context
+		Reason  error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -301,13 +396,14 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReconnectRequestInfo struct {
+		Context *context.Context
 		Reason  error
 		WasSent bool
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderCommitStartInfo struct {
-		RequestContext     *context.Context
+		Context            *context.Context
 		Topic              string
 		PartitionID        int64
 		PartitionSessionID int64
@@ -322,6 +418,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderCloseStartInfo struct {
+		Context            *context.Context
 		ReaderConnectionID string
 		CloseReason        error
 	}
@@ -333,6 +430,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderInitStartInfo struct {
+		Context                   *context.Context
 		PreInitReaderConnectionID string
 		InitRequestInfo           TopicReadStreamInitRequestInfo
 	}
@@ -351,11 +449,13 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	OnReadUpdateTokenStartInfo struct {
+		Context            *context.Context
 		ReaderConnectionID string
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	OnReadUpdateTokenMiddleTokenReceivedInfo struct {
+		Context  *context.Context
 		TokenLen int
 		Error    error
 	}
@@ -370,7 +470,7 @@ type (
 		Context              *context.Context
 		ReaderID             int64
 		TransactionSessionID string
-		Tx                   txInfo
+		Tx                   TxInfo
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -387,7 +487,7 @@ type (
 		ReaderID             int64
 		ReaderConnectionID   string
 		TransactionSessionID string
-		Tx                   txInfo
+		Tx                   TxInfo
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -401,7 +501,7 @@ type (
 		ReaderID             int64
 		ReaderConnectionID   string
 		TransactionSessionID string
-		Tx                   txInfo
+		Tx                   TxInfo
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -415,7 +515,7 @@ type (
 		ReaderID             int64
 		ReaderConnectionID   string
 		TransactionSessionID string
-		Tx                   txInfo
+		Tx                   TxInfo
 		TransactionResult    error
 	}
 
@@ -428,7 +528,7 @@ type (
 		ReaderID             int64
 		ReaderConnectionID   string
 		TransactionSessionID string
-		Tx                   txInfo
+		Tx                   TxInfo
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -460,6 +560,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterReconnectStartInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		Topic            string
 		ProducerID       string
@@ -477,6 +578,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterInitStreamStartInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		Topic            string
 		ProducerID       string
@@ -485,11 +587,13 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterInitStreamDoneInfo struct {
 		SessionID string
+		Endpoint  EndpointInfo
 		Error     error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCloseStartInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		Reason           error
 	}
@@ -501,6 +605,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCompressMessagesStartInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		SessionID        string
 		Codec            int32
@@ -512,10 +617,20 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCompressMessagesDoneInfo struct {
 		Error error
+
+		// UncompressedSize is the total size in bytes of the messages before compression.
+		// It is zero when Error is non-nil.
+		UncompressedSize int
+
+		// CompressedSize is the total size in bytes of the messages after compression
+		// with the Codec from TopicWriterCompressMessagesStartInfo (equal to UncompressedSize
+		// for the raw codec). It is zero when Error is non-nil.
+		CompressedSize int
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterSendMessagesStartInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		SessionID        string
 		Codec            int32
@@ -530,6 +645,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterResultMessagesInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		SessionID        string
 		PartitionID      int64
@@ -552,7 +668,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicOnWriterBeforeCommitTransactionStartInfo struct {
-		Ctx            *context.Context
+		Context        *context.Context
 		KqpSessionID   string
 		TopicSessionID string
 		TransactionID  string
@@ -566,6 +682,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicOnWriterAfterFinishTransactionStartInfo struct {
+		Context       *context.Context
 		Error         error
 		SessionID     string
 		TransactionID string
@@ -578,6 +695,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterSentGRPCMessageInfo struct {
+		Context               *context.Context
 		TopicStreamInternalID string
 		SessionID             string
 		MessageNumber         int
@@ -587,6 +705,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterReceiveGRPCMessageInfo struct {
+		Context               *context.Context
 		TopicStreamInternalID string
 		SessionID             string
 		MessageNumber         int
@@ -596,6 +715,7 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicOnWriterReadUnknownGrpcMessageInfo struct {
+		Context          *context.Context
 		WriterInstanceID string
 		SessionID        string
 		Error            error
@@ -618,3 +738,164 @@ const (
 func (r TopicWriterCompressMessagesReason) String() string {
 	return string(r)
 }
+
+type (
+	// TopicListener Events
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerStartInfo struct {
+		Context    *context.Context
+		ListenerID string
+		Consumer   string
+		Error      error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerInitStartInfo struct {
+		Context        *context.Context
+		ListenerID     string
+		Consumer       string
+		TopicSelectors []string
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerInitDoneInfo struct {
+		SessionID string
+		Error     error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerReceiveMessageInfo struct {
+		Context     *context.Context
+		ListenerID  string
+		SessionID   string
+		MessageType string
+		BytesSize   int
+		Error       error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerRouteMessageInfo struct {
+		Context            *context.Context
+		ListenerID         string
+		SessionID          string
+		MessageType        string
+		PartitionSessionID *int64
+		WorkerFound        bool
+		Error              error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerSplitMessageInfo struct {
+		Context         *context.Context
+		ListenerID      string
+		SessionID       string
+		MessageType     string
+		TotalBatches    int
+		TotalPartitions int
+		SplitBatches    int
+		RoutedBatches   int
+		Error           error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerErrorInfo struct {
+		Context    *context.Context
+		ListenerID string
+		SessionID  string
+		Error      error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerCloseStartInfo struct {
+		Context    *context.Context
+		ListenerID string
+		SessionID  string
+		Reason     error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerCloseDoneInfo struct {
+		WorkersClosed int
+		Error         error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerStartInfo struct {
+		Context            *context.Context
+		ListenerID         string
+		SessionID          string
+		PartitionSessionID int64
+		PartitionID        int64
+		Topic              string
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerProcessMessageStartInfo struct {
+		Context            *context.Context
+		ListenerID         string
+		SessionID          string
+		PartitionSessionID int64
+		PartitionID        int64
+		Topic              string
+		MessageType        string
+		MessagesCount      int
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerProcessMessageDoneInfo struct {
+		ProcessedMessages int
+		Error             error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerHandlerCallStartInfo struct {
+		Context            *context.Context
+		ListenerID         string
+		SessionID          string
+		PartitionSessionID int64
+		PartitionID        int64
+		Topic              string
+		HandlerType        string // "OnReadMessages", "OnStartPartition", "OnStopPartition"
+		MessagesCount      int
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerHandlerCallDoneInfo struct {
+		Error error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerStopStartInfo struct {
+		Context            *context.Context
+		ListenerID         string
+		SessionID          string
+		PartitionSessionID int64
+		PartitionID        int64
+		Topic              string
+		Reason             error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicPartitionWorkerStopDoneInfo struct {
+		Error error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerSendDataRequestInfo struct {
+		Context     *context.Context
+		ListenerID  string
+		SessionID   string
+		MessageType string
+		Error       error
+	}
+
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicListenerUnknownMessageInfo struct {
+		Context     *context.Context
+		ListenerID  string
+		SessionID   string
+		MessageType string
+		Error       error
+	}
+)

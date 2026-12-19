@@ -2,7 +2,9 @@ package topicwriterinternal
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -32,30 +34,38 @@ func NewTopicWriterTransaction(w *WriterReconnector, tx tx.Transaction, tracer *
 
 func (w *WriterWithTransaction) onBeforeCommitTransaction(ctx context.Context) (err error) {
 	traceCtx := ctx
-	onDone := trace.TopicOnWriterBeforeCommitTransaction(
+	onDone := gtrace.TopicOnWriterBeforeCommitTransaction(
 		w.tracer,
 		&traceCtx,
 		w.tx.SessionID(),
 		w.streamWriter.GetSessionID(),
 		w.tx.ID(),
 	)
-	ctx = traceCtx
 
 	defer func() {
 		onDone(err, w.streamWriter.GetSessionID())
+		ctx = traceCtx
 	}()
 
 	// wait message flushing
 	return w.Close(ctx)
 }
 
-func (w *WriterWithTransaction) WaitInit(ctx context.Context) (info InitialInfo, err error) {
+func (w *WriterWithTransaction) WaitInit(ctx context.Context) error {
 	return w.streamWriter.WaitInit(ctx)
 }
 
-func (w *WriterWithTransaction) Write(ctx context.Context, messages ...PublicMessage) error {
+func (w *WriterWithTransaction) WaitInitInfo(ctx context.Context) (InitialInfo, error) {
+	return w.streamWriter.WaitInitInfo(ctx)
+}
+
+func (w *WriterWithTransaction) Write(ctx context.Context, messages []PublicMessage) error {
+	if err := w.tx.UnLazy(ctx); err != nil {
+		return fmt.Errorf("ydb: failed to materialize transaction: %w", err)
+	}
+
 	for i := range messages {
-		messages[i].tx = w.tx
+		messages[i].Tx = w.tx
 	}
 
 	return w.streamWriter.Write(ctx, messages)

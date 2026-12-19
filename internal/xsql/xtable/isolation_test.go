@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 )
 
@@ -66,7 +66,8 @@ func TestToYDB(t *testing.T) {
 				Isolation: driver.IsolationLevel(sql.LevelSnapshot),
 				ReadOnly:  false,
 			},
-			err: true,
+			txControl: table.WithSnapshotReadWrite(),
+			err:       false,
 		},
 		{
 			name: xtest.CurrentFileLine(),

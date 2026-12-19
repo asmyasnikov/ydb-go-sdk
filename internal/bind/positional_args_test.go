@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestPositionalArgsBindRewriteQuery(t *testing.T) {
@@ -148,6 +148,27 @@ SELECT 1`,
 SELECT 1`,
 		},
 		{
+			sql: "SELECT '�' AS a, ? AS b",
+			args: []any{
+				100,
+			},
+			yql: "-- origin query with positional args replacement\nSELECT '�' AS a, $p0 AS b",
+			params: []any{
+				table.ValueParam("$p0", types.Int32Value(100)),
+			},
+		},
+		{
+			sql: "SELECT '\xff' AS a, ? AS b -- \xff\n, `�`, \"�\" /* � */",
+			args: []any{
+				100,
+			},
+			yql: "-- origin query with positional args replacement\n" +
+				"SELECT '\xff' AS a, $p0 AS b -- \xff\n, `�`, \"�\" /* � */",
+			params: []any{
+				table.ValueParam("$p0", types.Int32Value(100)),
+			},
+		},
+		{
 			sql: "SELECT ?, ?",
 			args: []any{
 				1,
@@ -235,6 +256,29 @@ SELECT $p0, $p1`,
 				table.ValueParam("$p0", types.Int32Value(100)),
 				table.ValueParam("$p1", types.Int32Value(200)),
 			},
+		},
+		{
+			// No '?' in query but args are present — PositionalArgs has nothing to bind,
+			// so it passes args through unchanged for other binders (e.g. NumericArgs).
+			sql: "SELECT $1, $2",
+			args: []any{
+				100,
+				200,
+			},
+			yql: "SELECT $1, $2",
+			params: []any{
+				100,
+				200,
+			},
+		},
+		{
+			// Fewer '?' than args — some args have no matching placeholder.
+			sql: "SELECT ?",
+			args: []any{
+				100,
+				200,
+			},
+			err: ErrInconsistentArgs,
 		},
 	} {
 		t.Run("", func(t *testing.T) {

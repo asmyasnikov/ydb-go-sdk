@@ -22,15 +22,16 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var _ baseTx.Transaction = &Transaction{}
 
 func TestBegin(t *testing.T) {
 	t.Run("HappyWay", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		client := NewMockQueryServiceClient(ctrl)
 		client.EXPECT().BeginTransaction(gomock.Any(), gomock.Any()).Return(&Ydb_Query.BeginTransactionResponse{
@@ -40,29 +41,29 @@ func TestBegin(t *testing.T) {
 			},
 		}, nil)
 		t.Log("begin")
-		txID, err := begin(ctx, client, "123", query.TxSettings())
+		txID, err := begin(ctx, newTestSessionWithClient("123", client, false), query.TxSettings())
 		require.NoError(t, err)
 		require.Equal(t, "123", txID)
 	})
 	t.Run("TransportError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		client := NewMockQueryServiceClient(ctrl)
 		client.EXPECT().BeginTransaction(gomock.Any(), gomock.Any()).Return(nil, grpcStatus.Error(grpcCodes.Unavailable, ""))
 		t.Log("begin")
-		_, err := begin(ctx, client, "123", query.TxSettings())
+		_, err := begin(ctx, newTestSessionWithClient("123", client, false), query.TxSettings())
 		require.Error(t, err)
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 	})
 	t.Run("OperationError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		client := NewMockQueryServiceClient(ctrl)
 		client.EXPECT().BeginTransaction(gomock.Any(), gomock.Any()).Return(nil,
 			xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE)),
 		)
 		t.Log("begin")
-		_, err := begin(ctx, client, "123", query.TxSettings())
+		_, err := begin(ctx, newTestSessionWithClient("123", client, false), query.TxSettings())
 		require.Error(t, err)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 	})
@@ -70,7 +71,7 @@ func TestBegin(t *testing.T) {
 
 func TestCommitTx(t *testing.T) {
 	t.Run("HappyWay", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().CommitTransaction(gomock.Any(), gomock.Any()).Return(
@@ -79,30 +80,30 @@ func TestCommitTx(t *testing.T) {
 			}, nil,
 		)
 		t.Log("commit")
-		err := commitTx(ctx, service, "123", "456")
+		_, err := commitTx(ctx, service, "123", "456")
 		require.NoError(t, err)
 	})
 	t.Run("TransportError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().CommitTransaction(gomock.Any(), gomock.Any()).Return(
 			nil, grpcStatus.Error(grpcCodes.Unavailable, ""),
 		)
 		t.Log("commit")
-		err := commitTx(ctx, service, "123", "456")
+		_, err := commitTx(ctx, service, "123", "456")
 		require.Error(t, err)
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 	})
 	t.Run("OperationError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().CommitTransaction(gomock.Any(), gomock.Any()).Return(nil,
 			xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE)),
 		)
 		t.Log("commit")
-		err := commitTx(ctx, service, "123", "456")
+		_, err := commitTx(ctx, service, "123", "456")
 		require.Error(t, err)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 	})
@@ -183,7 +184,7 @@ func TestTxOnCompleted(t *testing.T) {
 	t.Run("OnExecWithoutCommitTxSuccess", func(t *testing.T) {
 		e := fixenv.New(t)
 
-		responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+		responseStream := newExecuteQueryStreamMock(MockController(e))
 		responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 		}, nil)
@@ -205,7 +206,7 @@ func TestTxOnCompleted(t *testing.T) {
 	t.Run("OnQueryWithoutCommitTxSuccess", func(t *testing.T) {
 		e := fixenv.New(t)
 
-		responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+		responseStream := newExecuteQueryStreamMock(MockController(e))
 		responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 			Status: Ydb.StatusIds_SUCCESS,
 		}, nil)
@@ -227,7 +228,7 @@ func TestTxOnCompleted(t *testing.T) {
 		xtest.TestManyTimes(t, func(t testing.TB) {
 			e := fixenv.New(t)
 
-			responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+			responseStream := newExecuteQueryStreamMock(MockController(e))
 			responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status: Ydb.StatusIds_SUCCESS,
 			}, nil)
@@ -254,7 +255,7 @@ func TestTxOnCompleted(t *testing.T) {
 		xtest.TestManyTimes(t, func(t testing.TB) {
 			e := fixenv.New(t)
 
-			responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+			responseStream := newExecuteQueryStreamMock(MockController(e))
 			responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status: Ydb.StatusIds_SUCCESS,
 			}, nil)
@@ -287,7 +288,7 @@ func TestTxOnCompleted(t *testing.T) {
 		xtest.TestManyTimes(t, func(t testing.TB) {
 			e := fixenv.New(t)
 
-			responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+			responseStream := newExecuteQueryStreamMock(MockController(e))
 			responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status: Ydb.StatusIds_SUCCESS,
 			}, nil)
@@ -317,7 +318,7 @@ func TestTxOnCompleted(t *testing.T) {
 		xtest.TestManyTimes(t, func(t testing.TB) {
 			e := fixenv.New(t)
 
-			responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+			responseStream := newExecuteQueryStreamMock(MockController(e))
 			responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				Status: Ydb.StatusIds_SUCCESS,
 			}, nil)
@@ -353,7 +354,7 @@ func TestTxOnCompleted(t *testing.T) {
 		xtest.TestManyTimes(t, func(t testing.TB) {
 			e := fixenv.New(t)
 
-			responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+			responseStream := newExecuteQueryStreamMock(MockController(e))
 			responseStream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
 				ResultSetIndex: 0,
 				ResultSet:      &Ydb.ResultSet{},
@@ -410,7 +411,7 @@ func TestTxOnCompleted(t *testing.T) {
 				e := fixenv.New(t)
 
 				testErr := errors.New("test")
-				responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+				responseStream := newExecuteQueryStreamMock(MockController(e))
 				responseStream.EXPECT().Recv().Return(nil, testErr)
 
 				QueryGrpcMock(e).EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(responseStream, nil)
@@ -436,7 +437,7 @@ func TestTxOnCompleted(t *testing.T) {
 					e := fixenv.New(t)
 
 					errorReturned := false
-					responseStream := NewMockQueryService_ExecuteQueryClient(MockController(e))
+					responseStream := newExecuteQueryStreamMock(MockController(e))
 					responseStream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.ExecuteQueryResponsePart, error) {
 						errorReturned = true
 
@@ -465,7 +466,7 @@ func TestTxOnCompleted(t *testing.T) {
 
 func TestRollback(t *testing.T) {
 	t.Run("HappyWay", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().RollbackTransaction(gomock.Any(), gomock.Any()).Return(
@@ -478,7 +479,7 @@ func TestRollback(t *testing.T) {
 		require.NoError(t, err)
 	})
 	t.Run("TransportError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().RollbackTransaction(gomock.Any(), gomock.Any()).Return(
@@ -490,7 +491,7 @@ func TestRollback(t *testing.T) {
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 	})
 	t.Run("OperationError", func(t *testing.T) {
-		ctx := xtest.Context(t)
+		ctx := t.Context()
 		ctrl := gomock.NewController(t)
 		service := NewMockQueryServiceClient(ctrl)
 		service.EXPECT().RollbackTransaction(gomock.Any(), gomock.Any()).Return(nil,
@@ -501,4 +502,299 @@ func TestRollback(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 	})
+}
+
+func TestTransactionSessionIDAndNodeID(t *testing.T) {
+	e := fixenv.New(t)
+	tx := TransactionOverGrpcMock(e)
+
+	sessionID := tx.SessionID()
+	require.Contains(t, sessionID, "test-session-id")
+
+	nodeID := tx.NodeID()
+	require.Equal(t, uint32(0), nodeID)
+}
+
+func TestTransactionOnBeforeCommit(t *testing.T) {
+	e := fixenv.New(t)
+	ctx := t.Context()
+
+	tx := TransactionOverGrpcMock(e)
+
+	// Test OnBeforeCommit
+	callbackCalled := false
+	tx.OnBeforeCommit(func(ctx context.Context) error {
+		callbackCalled = true
+
+		return nil
+	})
+
+	// Setup commit expectation
+	client := QueryGrpcMock(e)
+	client.EXPECT().CommitTransaction(gomock.Any(), gomock.Any()).Return(&Ydb_Query.CommitTransactionResponse{
+		Status: Ydb.StatusIds_SUCCESS,
+	}, nil)
+
+	err := tx.CommitTx(ctx)
+	require.NoError(t, err)
+	require.True(t, callbackCalled)
+}
+
+func TestTransactionOnBeforeCommitWithError(t *testing.T) {
+	e := fixenv.New(t)
+	ctx := t.Context()
+
+	tx := TransactionOverGrpcMock(e)
+
+	// Test OnBeforeCommit with error
+	expectedErr := errors.New("before commit error")
+	tx.OnBeforeCommit(func(ctx context.Context) error {
+		return expectedErr
+	})
+
+	// Commit should fail due to OnBeforeCommit error
+	err := tx.CommitTx(ctx)
+	require.Error(t, err)
+	require.ErrorIs(t, err, expectedErr)
+}
+
+func TestTransactionRejectsIsolation(t *testing.T) {
+	tx := &Transaction{
+		s:          SessionOverGrpcMock(fixenv.New(t)),
+		txSettings: query.SnapshotRO.TxSettings(),
+	}
+	_, err := tx.executeSettings(query.SnapshotRO)
+	require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+}
+
+func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
+	t.Run("MatchingTxControlWithLazyTx", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction without setting its ID (lazy transaction)
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				// Don't set the ID, keep it as LazyTxID
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+
+		// Try to execute with the same TxControl
+		txControl := baseTx.SerializableReadWriteTxControl()
+		settings, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should not return an error since TxControl matches
+		require.NoError(t, err)
+		// Verify that the returned settings use BeginTx selector (not TxID) for lazy transactions
+		actualControl := settings.TxControl().ToYdbQueryTransactionControl()
+		require.NotNil(t, actualControl)
+		require.NotNil(t, actualControl.GetBeginTx(), "Expected BeginTx selector for lazy transaction")
+		require.Empty(t, actualControl.GetTxId(), "Expected no TxID for lazy transaction")
+	})
+
+	t.Run("DifferentTxControlWithLazyTx", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction without setting its ID (lazy transaction)
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				// Don't set the ID, keep it as LazyTxID
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+
+		// Try to execute with a different TxControl (SnapshotReadOnly)
+		txControl := baseTx.SnapshotReadOnlyTxControl()
+		_, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should return an error since TxControl doesn't match
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	})
+
+	t.Run("MatchingTxControlWithCommitDiffers", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction without setting its ID (lazy transaction)
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				// Don't set the ID, keep it as LazyTxID
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+
+		// Try to execute with the same TxControl but with commit flag
+		txControl := baseTx.SerializableReadWriteTxControl(baseTx.CommitTx())
+		_, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should return an error since commit flag differs
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	})
+
+	t.Run("WithMatchingTxID", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction with txSettings set to SerializableReadWrite
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				id.SetTxID(fmt.Sprintf("test-transaction-id-%v", e.T().Name()))
+
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+
+		// Try to execute with a TxControl that matches the txSettings used to begin the transaction
+		txControl := baseTx.SerializableReadWriteTxControl()
+		settings, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should not return an error since TxControl matches the original txSettings
+		require.NoError(t, err)
+		// Verify that the returned settings use TxID selector (not BeginTx) for started transactions
+		actualControl := settings.TxControl().ToYdbQueryTransactionControl()
+		require.NotNil(t, actualControl)
+		require.Equal(t, tx.ID(), actualControl.GetTxId(), "Expected TxID selector to match transaction ID")
+		require.Nil(t, actualControl.GetBeginTx(), "Expected no BeginTx selector for started transaction")
+	})
+
+	t.Run("WithDifferentTxID", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction with txSettings set to SerializableReadWrite
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				id.SetTxID(fmt.Sprintf("test-transaction-id-%v", e.T().Name()))
+
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+
+		// Try to execute with a TxControl that uses a different transaction mode
+		txControl := baseTx.SnapshotReadOnlyTxControl()
+		_, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should return an error since TxControl doesn't match
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	})
+
+	t.Run("WithBeginTxOnStartedTx", func(t *testing.T) {
+		e := fixenv.New(t)
+		// Create a transaction with txSettings set to SnapshotReadOnly
+		tx := &Transaction{
+			LazyID: func() (id baseTx.LazyID) {
+				id.SetTxID(fmt.Sprintf("test-transaction-id-%v", e.T().Name()))
+
+				return id
+			}(),
+			s:          SessionOverGrpcMock(e),
+			txSettings: query.TxSettings(query.WithSnapshotReadOnly()),
+		}
+
+		// Try to execute with a TxControl that tries to begin a different transaction type
+		txControl := baseTx.SerializableReadWriteTxControl()
+		_, err := tx.executeSettings(options.WithTxControl(txControl))
+
+		// Should return an error since the transaction settings don't match
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	})
+}
+
+func TestTransactionTraceWithCommit(t *testing.T) {
+	stopExecute := errors.New("execute stopped")
+
+	for _, withCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("WithCommit=%v", withCommit), func(t *testing.T) {
+			var executeOpts []options.Execute
+			if withCommit {
+				executeOpts = append(executeOpts, query.WithCommit())
+			}
+
+			t.Run("Exec", func(t *testing.T) {
+				var gotWithCommit bool
+
+				e := fixenv.New(t)
+				QueryGrpcMock(e).EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).
+					Return(nil, stopExecute).AnyTimes()
+
+				tx := TransactionOverGrpcMock(e)
+				tx.s.trace = &trace.Query{
+					OnTxExec: func(info trace.QueryTxExecStartInfo) func(trace.QueryTxExecDoneInfo) {
+						gotWithCommit = info.WithCommit
+
+						return func(trace.QueryTxExecDoneInfo) {}
+					},
+				}
+
+				_ = tx.Exec(sf.Context(e), "", executeOpts...)
+				require.Equal(t, withCommit, gotWithCommit)
+			})
+
+			t.Run("Query", func(t *testing.T) {
+				var gotWithCommit bool
+
+				e := fixenv.New(t)
+				QueryGrpcMock(e).EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).
+					Return(nil, stopExecute).AnyTimes()
+
+				tx := TransactionOverGrpcMock(e)
+				tx.s.trace = &trace.Query{
+					OnTxQuery: func(info trace.QueryTxQueryStartInfo) func(trace.QueryTxQueryDoneInfo) {
+						gotWithCommit = info.WithCommit
+
+						return func(trace.QueryTxQueryDoneInfo) {}
+					},
+				}
+
+				_, _ = tx.Query(sf.Context(e), "", executeOpts...)
+				require.Equal(t, withCommit, gotWithCommit)
+			})
+
+			t.Run("QueryResultSet", func(t *testing.T) {
+				var gotWithCommit bool
+
+				e := fixenv.New(t)
+				QueryGrpcMock(e).EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).
+					Return(nil, stopExecute).AnyTimes()
+
+				tx := TransactionOverGrpcMock(e)
+				tx.s.trace = &trace.Query{
+					OnTxQueryResultSet: func(info trace.QueryTxQueryResultSetStartInfo) func(trace.QueryTxQueryResultSetDoneInfo) {
+						gotWithCommit = info.WithCommit
+
+						return func(trace.QueryTxQueryResultSetDoneInfo) {}
+					},
+				}
+
+				_, _ = tx.QueryResultSet(sf.Context(e), "", executeOpts...)
+				require.Equal(t, withCommit, gotWithCommit)
+			})
+
+			t.Run("QueryRow", func(t *testing.T) {
+				var gotWithCommit bool
+
+				e := fixenv.New(t)
+				QueryGrpcMock(e).EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).
+					Return(nil, stopExecute).AnyTimes()
+
+				tx := TransactionOverGrpcMock(e)
+				tx.s.trace = &trace.Query{
+					OnTxQueryRow: func(info trace.QueryTxQueryRowStartInfo) func(trace.QueryTxQueryRowDoneInfo) {
+						gotWithCommit = info.WithCommit
+
+						return func(trace.QueryTxQueryRowDoneInfo) {}
+					},
+				}
+
+				_, _ = tx.QueryRow(sf.Context(e), "", executeOpts...)
+				require.Equal(t, withCommit, gotWithCommit)
+			})
+		})
+	}
 }

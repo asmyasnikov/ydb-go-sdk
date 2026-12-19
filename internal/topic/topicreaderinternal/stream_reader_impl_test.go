@@ -14,6 +14,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -22,9 +23,32 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
+
+func TestReceivedMessagesCountOnlyAcceptedBatches(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	closed := errors.New("close after first batch")
+	var counts []int
+	e.reader.cfg.Trace.OnReaderReceivedMessages = func(info trace.TopicReaderMessagesInfo) {
+		require.Equal(t, "/test", info.Topic)
+		counts = append(counts, info.MessagesCount)
+		require.NoError(t, e.reader.batcher.Close(closed))
+	}
+	err := e.reader.onReadResponse(&rawtopicreader.ReadResponse{
+		BytesSize: 125,
+		PartitionData: []rawtopicreader.PartitionData{{
+			PartitionSessionID: e.partitionSessionID,
+			Batches: []rawtopicreader.Batch{
+				{MessageData: []rawtopicreader.MessageData{{Offset: 20}, {Offset: 21}}},
+				{MessageData: []rawtopicreader.MessageData{{Offset: 22}}},
+			},
+		}},
+	})
+	require.ErrorIs(t, err, closed)
+	require.Equal(t, []int{2}, counts)
+}
 
 func TestTopicStreamReaderImpl_BufferCounterOnStopPartition(t *testing.T) {
 	table := []struct {
@@ -1149,7 +1173,7 @@ func TestTopicStreamReadImpl_CommitWithBadSession(t *testing.T) {
 		require.ErrorIs(
 			t,
 			commitByMode(topicreadercommon.CommitModeSync),
-			topicreadercommon.PublicErrCommitSessionToExpiredSession,
+			topicreadercommon.ErrPublicCommitSessionToExpiredSession,
 		)
 	})
 	t.Run("CommitModeAsync", func(t *testing.T) {
@@ -1270,17 +1294,6 @@ func (e *streamEnv) Start() {
 	})
 }
 
-func (e *streamEnv) readerReceiveWaitClose(callback func()) {
-	e.stream.EXPECT().Recv().DoAndReturn(func() (rawtopicreader.ServerMessage, error) {
-		if callback != nil {
-			callback()
-		}
-		<-e.ctx.Done()
-
-		return nil, errors.New("test reader closed")
-	})
-}
-
 func (e *streamEnv) SendFromServer(msg rawtopicreader.ServerMessage) {
 	e.SendFromServerAndSetNextCallback(msg, nil)
 }
@@ -1384,6 +1397,8 @@ func TestUpdateCommitInTransaction(t *testing.T) {
 		require.NoError(t, err)
 		err = e.reader.commitWithTransaction(e.ctx, txMock, batch)
 		require.NoError(t, err)
+		err = txMock.onBeforeCommit[0](e.ctx)
+		require.NoError(t, err)
 
 		require.Len(t, txMock.onCompleted, 1)
 		txMock.onCompleted[0](nil)
@@ -1410,14 +1425,43 @@ func TestUpdateCommitInTransaction(t *testing.T) {
 		})
 		require.NoError(t, err)
 		err = e.reader.commitWithTransaction(e.ctx, txMock, batch)
+		require.NoError(t, err)
+
+		require.NotEmpty(t, txMock.onBeforeCommit)
+		err = txMock.onBeforeCommit[0](e.ctx)
 		require.ErrorIs(t, err, testError)
-		require.NoError(t, xerrors.RetryableError(err))
-		require.Empty(t, txMock.onCompleted)
+		txMock.onCompleted[0](err)
 
 		require.True(t, e.reader.closed)
 		require.ErrorIs(t, e.reader.err, testError)
 		require.Error(t, xerrors.RetryableError(e.reader.err))
-		require.True(t, txMock.RolledBack)
+		require.False(t, txMock.RolledBack, "Rollback is an responsibility of tx itself")
 		require.True(t, txMock.materialized)
+	})
+	t.Run("UpdateOffsetsInTransaction must be executed on the tx Node", func(t *testing.T) {
+		e := newTopicReaderTestEnv(t)
+		e.Start()
+
+		txMock := newMockTransactionWrapper("test-session-id", "test-tx-id")
+		txMock.nodeID = 123
+
+		e.TopicClient.EXPECT().UpdateOffsetsInTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *rawtopic.UpdateOffsetsInTransactionRequest) error {
+				nodeID, ok := endpoint.ContextNodeID(ctx)
+
+				require.True(t, ok)
+				require.Equal(t, uint32(123), nodeID)
+
+				return nil
+			})
+
+		batch, err := topicreadercommon.NewBatch(e.partitionSession, nil)
+		require.NoError(t, err)
+
+		err = e.reader.commitWithTransaction(e.ctx, txMock, batch)
+		require.NoError(t, err)
+
+		err = txMock.onBeforeCommit[0](e.ctx)
+		require.NoError(t, err)
 	})
 }

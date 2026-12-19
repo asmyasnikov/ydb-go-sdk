@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"math/rand"
 	"os"
 	"path"
@@ -18,15 +19,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/version"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/log"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/decimal"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
-	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
 func TestQueryExecute(t *testing.T) {
@@ -541,8 +544,10 @@ SELECT * FROM AS_TABLE($arg);
 }
 
 func TestQueryWideDateTimeTypes(t *testing.T) {
-	if os.Getenv("YDB_VERSION") != "nightly" && version.Lt(os.Getenv("YDB_VERSION"), "25.1") {
-		t.Skip("require enables transactions for topics")
+	ydbVersion := os.Getenv("YDB_VERSION")
+
+	if ydbVersion == "latest" || (ydbVersion != "nightly" && version.Lt(ydbVersion, "25.1")) {
+		t.Skip("require enables wide date/interval types")
 	}
 
 	scope := newScope(t)
@@ -669,8 +674,8 @@ func TestQueryWideIntervalTypes(t *testing.T) {
 				CAST("PT20M34.56789S" AS Interval64),
 				CAST("PT20M34.56789S" AS Interval64),
 			;`,
-			expYdbValue: value.OptionalValue(value.Interval64ValueFromDuration(time.Duration(1234567890))),
-			expGoValue:  time.Duration(1234567890),
+			expYdbValue: value.OptionalValue(value.Interval64ValueFromDuration(1234567890 * time.Microsecond)),
+			expGoValue:  1234567890 * time.Microsecond,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -704,4 +709,411 @@ func TestQueryWideIntervalTypes(t *testing.T) {
 			require.Equal(t, tt.expGoValue, actInterval)
 		})
 	}
+}
+
+// https://github.com/ydb-platform/ydb-go-sdk/issues/1785
+func TestIssue1785FillDecimalFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(xtest.Context(t))
+	defer cancel()
+	db, err := ydb.Open(ctx,
+		os.Getenv("YDB_CONNECTION_STRING"),
+		ydb.WithAccessTokenCredentials(os.Getenv("YDB_ACCESS_TOKEN_CREDENTIALS")),
+		ydb.WithTraceQuery(
+			log.Query(
+				log.Default(os.Stdout,
+					log.WithLogQuery(),
+					log.WithColoring(),
+					log.WithMinLevel(log.INFO),
+				),
+				trace.QueryEvents,
+			),
+		),
+	)
+	require.NoError(t, err)
+	t.Run("Query", func(t *testing.T) {
+		type RowData struct {
+			Id         uint64          `sql:"id"`
+			DecimalVal decimal.Decimal `sql:"dc"`
+		}
+		result, err := db.Query().Query(ctx, `
+        SELECT id, dc
+        FROM AS_TABLE(
+          AsList(
+            AsStruct(1u AS id, decimal("10.01",22,9) AS dc),
+            AsStruct(2u AS id, decimal("-5.33",22,9) AS dc),
+			AsStruct(3u AS id, decimal("1844674407370955.1615",22,9) AS dc)
+            )
+          );
+        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+		)
+		require.NoError(t, err)
+		resultSet, err := result.NextResultSet(ctx)
+		require.NoError(t, err)
+		row, err := resultSet.NextRow(ctx)
+		require.NoError(t, err)
+		var rd RowData
+		err = row.ScanStruct(&rd)
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(1), rd.Id)
+		require.EqualValues(t, decimal.Decimal{Bytes: decimal.BigIntToByte(big.NewInt(10010000000), 22), Precision: 22, Scale: 9}, rd.DecimalVal)
+		row, err = resultSet.NextRow(ctx)
+		require.NoError(t, err)
+		err = row.ScanStruct(&rd)
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(2), rd.Id)
+		require.EqualValues(t, decimal.Decimal{Bytes: decimal.BigIntToByte(big.NewInt(-5330000000), 22), Precision: 22, Scale: 9}, rd.DecimalVal)
+		row, err = resultSet.NextRow(ctx)
+		require.NoError(t, err)
+		err = row.ScanStruct(&rd)
+		require.NoError(t, err)
+		expectedVal := decimal.Decimal{Bytes: [16]byte{0, 19, 66, 97, 114, 199, 77, 130, 43, 135, 143, 232, 0, 0, 0, 0}, Precision: 22, Scale: 9}
+		require.EqualValues(t, expectedVal, rd.DecimalVal)
+	})
+}
+
+// https://github.com/ydb-platform/ydb-go-sdk/issues/1872
+func TestIssue1872QueryWarning(t *testing.T) {
+	const (
+		unusedSymbolIssueCode   uint32 = 4527
+		typeAnnotationIssueCode uint32 = 1030
+		infoIssueSeverity       uint32 = 3
+	)
+	ctx, cancel := context.WithCancel(xtest.Context(t))
+	defer cancel()
+	db, err := ydb.Open(ctx,
+		os.Getenv("YDB_CONNECTION_STRING"),
+		ydb.WithAccessTokenCredentials(os.Getenv("YDB_ACCESS_TOKEN_CREDENTIALS")),
+		ydb.WithTraceQuery(
+			log.Query(
+				log.Default(os.Stdout,
+					log.WithLogQuery(),
+					log.WithColoring(),
+					log.WithMinLevel(log.INFO),
+				),
+				trace.QueryEvents,
+			),
+		),
+	)
+	require.NoError(t, err)
+	_ = db.Query().Exec(ctx,
+		`drop table TestIssue1872QueryWarning;`,
+	)
+	err = db.Query().Exec(ctx,
+		`create table TestIssue1872QueryWarning
+			(Id uint64, Amount decimal(22,9) , primary key(Id));`,
+		query.WithParameters(
+			ydb.ParamsBuilder().
+				Param("$p1").Text("test1").
+				Build(),
+		),
+	)
+	require.NoError(t, err)
+	t.Run("Query with declare", func(t *testing.T) {
+		collector := make([]*Ydb_Issue.IssueMessage, 0)
+		_, err := db.Query().Query(ctx, `
+				DECLARE $x as String;
+				SELECT 42;
+				SELECT 43;
+	        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				collector = append(collector, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+	})
+	t.Run("Exec with declare", func(t *testing.T) {
+		collector := make([]*Ydb_Issue.IssueMessage, 0)
+		_, err := db.Query().Query(ctx, `
+					DECLARE $x as String;
+					SELECT 42;
+					SELECT 43;
+		        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				collector = append(collector, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+	})
+	var issues []*Ydb_Issue.IssueMessage
+	t.Run("Query no warnings", func(t *testing.T) {
+		_, err := db.Query().Query(ctx, `
+				SELECT 42;
+				SELECT 43;
+	        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				issues = append(issues, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+	})
+	require.False(t, hasQueryIssueMoreSevereThan(issues, infoIssueSeverity))
+	issues = nil
+	t.Run("Exec no warnings", func(t *testing.T) {
+		_, err := db.Query().Query(ctx, `
+				SELECT 42;
+				SELECT 43;
+	        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				issues = append(issues, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+	})
+	require.False(t, hasQueryIssueMoreSevereThan(issues, infoIssueSeverity))
+	t.Run("Exec insert", func(t *testing.T) {
+		var issueList []*Ydb_Issue.IssueMessage
+		err := db.Query().Exec(ctx, `
+			insert into TestIssue1872QueryWarning (Id, Amount)
+			values (-7, Decimal("37.01",22,9));
+			`,
+			query.WithIssuesHandler(func(issues []*Ydb_Issue.IssueMessage) {
+				issueList = issues
+			}),
+		)
+		require.NoError(t, err)
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
+	})
+
+	t.Run("Exec complex", func(t *testing.T) {
+		collector := make([]*Ydb_Issue.IssueMessage, 0)
+		err = db.Query().Exec(ctx,
+			`DECLARE $x as String;
+				    DECLARE $x1 as String;
+					SELECT 42;
+					insert into TestIssue1872QueryWarning (Id, Amount) values (-3, Decimal("3.01",22,9));
+					SELECT 43;`,
+			query.WithParameters(
+				ydb.ParamsBuilder().
+					Param("$p1").Text("test1").
+					Build(),
+			),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				collector = append(collector, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+		typeAnnotation := queryIssueByCode(collector, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
+	})
+	t.Run("Query complex", func(t *testing.T) {
+		collector := make([]*Ydb_Issue.IssueMessage, 0)
+		err = db.Query().Exec(ctx,
+			`	DECLARE $x as String;
+				    DECLARE $x1 as String;
+					SELECT 42;
+					insert into TestIssue1872QueryWarning (Id, Amount) values (-6, Decimal("3.01",22,9));
+					SELECT 43;`,
+			query.WithParameters(
+				ydb.ParamsBuilder().
+					Param("$p1").Text("test1").
+					Build(),
+			),
+			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
+				collector = append(collector, issueList...)
+			}),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+		typeAnnotation := queryIssueByCode(collector, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
+	})
+	t.Run("Query 2 inserts", func(t *testing.T) {
+		var issueList []*Ydb_Issue.IssueMessage
+		_, err := db.Query().Query(ctx, `
+		        insert into TestIssue1872QueryWarning (Id, Amount) values (-9, Decimal("3.01",22,9));
+				insert into TestIssue1872QueryWarning (Id, Amount) values (-5, Decimal("5.01",22,9));
+		        `,
+			query.WithParameters(
+				ydb.ParamsBuilder().
+					Param("$p1").Text("test").
+					Build(),
+			),
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issues []*Ydb_Issue.IssueMessage) {
+				issueList = issues
+			}),
+		)
+		require.NoError(t, err)
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
+	})
+	t.Run("Exec 2 inserts", func(t *testing.T) {
+		var issueList []*Ydb_Issue.IssueMessage
+		_, err := db.Query().Query(ctx, `
+		        insert into TestIssue1872QueryWarning (Id, Amount) values (-19, Decimal("3.01",22,9));
+				insert into TestIssue1872QueryWarning (Id, Amount) values (-15, Decimal("5.01",22,9));
+		        `,
+			query.WithParameters(
+				ydb.ParamsBuilder().
+					Param("$p1").Text("test").
+					Build(),
+			),
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+			query.WithIssuesHandler(func(issues []*Ydb_Issue.IssueMessage) {
+				issueList = issues
+			}),
+		)
+		require.NoError(t, err)
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
+	})
+}
+
+// https://github.com/ydb-platform/ydb-go-sdk/issues/1878
+func TestIssue1878ConcurrentResultSet(t *testing.T) {
+	ctx, cancel := context.WithCancel(xtest.Context(t))
+	defer cancel()
+	db, err := ydb.Open(ctx,
+		os.Getenv("YDB_CONNECTION_STRING"),
+		ydb.WithAccessTokenCredentials(os.Getenv("YDB_ACCESS_TOKEN_CREDENTIALS")),
+		ydb.WithTraceQuery(
+			log.Query(
+				log.Default(os.Stdout,
+					log.WithLogQuery(),
+					log.WithColoring(),
+					log.WithMinLevel(log.INFO),
+				),
+				trace.QueryEvents,
+			),
+		),
+	)
+	require.NoError(t, err)
+	t.Run("Select with enabled option", func(t *testing.T) {
+		res, err := db.Query().Query(ctx, `
+				SELECT 1;
+				SELECT 2;
+				SELECT 3;
+				SELECT 4;
+				SELECT 5;
+	        `,
+			query.WithSyntax(query.SyntaxYQL),
+			query.WithIdempotent(),
+		)
+		require.NoError(t, err)
+		rsCount := 0
+		for rs, err := range res.ResultSets(ctx) {
+			rsCount++
+			require.NoError(t, err)
+			row, err := rs.NextRow(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 1, len(row.Values()))
+			require.EqualValues(t, rsCount, row.Values()[0])
+		}
+		require.NoError(t, res.Close(ctx))
+		require.Equal(t, 5, rsCount)
+	})
+}
+
+func TestQueryDerivedTypesScan(t *testing.T) {
+	scope := newScope(t)
+	driver := scope.Driver()
+
+	// Prepare test data with derived types
+	var (
+		inputInt32   = testInt32(42)
+		inputUint64  = testUint64(100)
+		inputFloat64 = testFloat64(3.14)
+		inputString  = testString("hello")
+		inputBool    = testBool(true)
+		inputBytes   = testBytes("world")
+		dt           = time.Date(2023, 3, 1, 16, 34, 18, 0, time.UTC)
+	)
+
+	// Query with parameters and scan into derived types
+	row, err := driver.Query().QueryRow(scope.Ctx, `
+		DECLARE $vInt32 AS Int32;
+		DECLARE $vUint64 AS Uint64;
+		DECLARE $vFloat64 AS Double;
+		DECLARE $vString AS Utf8;
+		DECLARE $vBool AS Bool;
+		DECLARE $vBytes AS String;
+		DECLARE $vDateTime AS DateTime;
+		
+		SELECT 
+			$vInt32 AS vInt32,
+			$vUint64 AS vUint64,
+			$vFloat64 AS vFloat64,
+			$vString AS vString,
+			$vBool AS vBool,
+			$vBytes AS vBytes,
+			$vDateTime AS vDateTime;
+	`,
+		query.WithParameters(
+			ydb.ParamsBuilder().
+				Param("$vInt32").Int32(int32(inputInt32)).
+				Param("$vUint64").Uint64(uint64(inputUint64)).
+				Param("$vFloat64").Double(float64(inputFloat64)).
+				Param("$vString").Text(string(inputString)).
+				Param("$vBool").Bool(bool(inputBool)).
+				Param("$vBytes").Bytes([]byte(inputBytes)).
+				Param("$vDateTime").Datetime(dt).
+				Build(),
+		),
+	)
+	scope.Require.NoError(err)
+
+	var (
+		resInt32    testInt32
+		resUint64   testUint64
+		resFloat64  testFloat64
+		resString   testString
+		resBool     testBool
+		resBytes    testBytes
+		resDateTime time.Time
+	)
+
+	err = row.Scan(&resInt32, &resUint64, &resFloat64, &resString, &resBool, &resBytes, &resDateTime)
+	scope.Require.NoError(err)
+
+	scope.Require.Equal(inputInt32, resInt32)
+	scope.Require.Equal(inputUint64, resUint64)
+	scope.Require.Equal(inputFloat64, resFloat64)
+	scope.Require.Equal(inputString, resString)
+	scope.Require.Equal(inputBool, resBool)
+	scope.Require.Equal(inputBytes, resBytes)
+	scope.Require.Equal(dt, resDateTime.UTC())
+}
+
+func queryIssueByCode(issues []*Ydb_Issue.IssueMessage, code uint32) *Ydb_Issue.IssueMessage {
+	for _, issue := range issues {
+		if issue.GetIssueCode() == code {
+			return issue
+		}
+		if nested := queryIssueByCode(issue.GetIssues(), code); nested != nil {
+			return nested
+		}
+	}
+
+	return nil
+}
+
+func hasQueryIssueMoreSevereThan(issues []*Ydb_Issue.IssueMessage, severity uint32) bool {
+	for _, issue := range issues {
+		if issue.GetSeverity() < severity || hasQueryIssueMoreSevereThan(issue.GetIssues(), severity) {
+			return true
+		}
+	}
+
+	return false
 }

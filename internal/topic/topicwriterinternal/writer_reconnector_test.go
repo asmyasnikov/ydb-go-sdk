@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -21,13 +22,12 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawydb"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
-
-var testCommonEncoders = NewMultiEncoder()
 
 func TestWriterImpl_AutoSeq(t *testing.T) {
 	t.Run("OK", func(t *testing.T) {
@@ -52,7 +52,7 @@ func TestWriterImpl_AutoSeq(t *testing.T) {
 
 		const messCount = 1000
 		wg.Add(messCount)
-		for i := 0; i < messCount; i++ {
+		for i := range messCount {
 			go fWrite(i)
 		}
 		wg.Wait()
@@ -87,6 +87,20 @@ func TestWriterImpl_CheckMessages(t *testing.T) {
 	})
 }
 
+func TestWriterImpl_WriteWithKey(t *testing.T) {
+	t.Run("WriteWithKeyToSingleWriter", func(t *testing.T) {
+		ctx := xtest.Context(t)
+		w := newWriterReconnectorStopped(NewWriterReconnectorConfig())
+		w.firstConnectionHandled.Store(true)
+
+		maxSize := 5
+		w.cfg.MaxMessageSize = maxSize
+
+		err := w.Write(ctx, []PublicMessage{{Data: bytes.NewReader(make([]byte, maxSize)), Key: "test"}})
+		require.ErrorIs(t, err, errWritingByKeyNotSupported)
+	})
+}
+
 func TestWriterImpl_Write(t *testing.T) {
 	t.Run("PushToQueue", func(t *testing.T) {
 		ctx := context.Background()
@@ -97,17 +111,17 @@ func TestWriterImpl_Write(t *testing.T) {
 		err := w.Write(ctx, newTestMessages(1, 3, 5))
 		require.NoError(t, err)
 
-		expectedMap := map[int]messageWithDataContent{
-			1: newTestMessageWithDataContent(1),
-			2: newTestMessageWithDataContent(3),
-			3: newTestMessageWithDataContent(5),
+		expectedMap := map[int]*queuedMessage{
+			1: {messageWithDataContent: newTestMessageWithDataContent(1)},
+			2: {messageWithDataContent: newTestMessageWithDataContent(3)},
+			3: {messageWithDataContent: newTestMessageWithDataContent(5)},
 		}
 
 		for k := range expectedMap {
 			mess := expectedMap[k]
 			_, err = mess.GetEncodedBytes(rawtopiccommon.CodecRaw)
 			require.NoError(t, err)
-			mess.metadataCached = true
+			mess.MetadataCached = true
 			expectedMap[k] = mess
 		}
 
@@ -182,6 +196,27 @@ func TestWriterImpl_Write(t *testing.T) {
 	})
 }
 
+func TestWriterImpl_WriteInternal(t *testing.T) {
+	t.Run("PreserveCreatedAt", func(t *testing.T) {
+		ctx := context.Background()
+		w := newTestWriterStopped()
+		w.firstConnectionHandled.Store(true)
+
+		messageTime := time.Date(2022, 9, 7, 11, 34, 0, 0, time.UTC)
+		msg := topicwritercommon.NewMessageDataWithContent(PublicMessage{
+			SeqNo:     1,
+			CreatedAt: messageTime,
+			Data:      bytes.NewReader([]byte("123")),
+		}, testCommonEncoders)
+		require.NoError(t, msg.CacheMessageData(rawtopiccommon.CodecRaw))
+
+		err := w.WriteInternal(ctx, []topicwritercommon.MessageWithDataContent{msg})
+		require.NoError(t, err)
+		require.Len(t, w.queue.messagesByOrder, 1)
+		require.Equal(t, messageTime, w.queue.messagesByOrder[1].CreatedAt)
+	})
+}
+
 func TestWriterImpl_WriteCodecs(t *testing.T) {
 	t.Run("ForceRaw", func(t *testing.T) {
 		var err error
@@ -253,11 +288,11 @@ func TestWriterImpl_WriteCodecs(t *testing.T) {
 			messReceived <- writeReq.Codec
 
 			return nil
-		}).Times(codecMeasureIntervalBatches * 2)
+		}).Times(topicwritercommon.CodecMeasureIntervalBatches * 2)
 
 		codecs := make(map[rawtopiccommon.Codec]empty.Struct)
 
-		for i := 0; i < codecMeasureIntervalBatches; i++ {
+		for range topicwritercommon.CodecMeasureIntervalBatches {
 			require.NoError(t, e.writer.Write(e.ctx, []PublicMessage{{
 				Data: bytes.NewReader(messContentShort),
 			}}))
@@ -266,7 +301,7 @@ func TestWriterImpl_WriteCodecs(t *testing.T) {
 			codecs[codec] = empty.Struct{}
 		}
 
-		for i := 0; i < codecMeasureIntervalBatches; i++ {
+		for range topicwritercommon.CodecMeasureIntervalBatches {
 			require.NoError(t, e.writer.Write(e.ctx, []PublicMessage{{
 				Data: bytes.NewReader(messContentLong),
 			}}))
@@ -310,7 +345,7 @@ func TestWriterReconnector_Write_QueueLimit(t *testing.T) {
 		}()
 		err = w.Write(ctxNoQueueSpace, newTestMessages(3))
 		require.Error(t, err)
-		require.NotErrorIs(t, err, PublicErrMessagesPutToInternalQueueBeforeError)
+		require.NotErrorIs(t, err, ErrPublicMessagesPutToInternalQueueBeforeError)
 
 		// Test queue space becomes available after ack
 		go func() {
@@ -439,7 +474,7 @@ func TestMessagesPutToInternalQueueBeforeError(t *testing.T) {
 		cancel()
 	}()
 	err := w.Write(ctxCancel, newTestMessages(1))
-	require.ErrorIs(t, err, PublicErrMessagesPutToInternalQueueBeforeError)
+	require.ErrorIs(t, err, ErrPublicMessagesPutToInternalQueueBeforeError)
 }
 
 func TestEnv(t *testing.T) {
@@ -465,7 +500,7 @@ func TestWriterImpl_InitSession(t *testing.T) {
 	require.True(t, isClosed(w.firstInitResponseProcessedChan))
 }
 
-func TestWriterImpl_WaitInit(t *testing.T) {
+func TestWriterImpl_WaitInitInfo(t *testing.T) {
 	t.Run("OK", func(t *testing.T) {
 		w := newTestWriterStopped(WithAutoSetSeqNo(true))
 		expectedInitData := InitialInfo{
@@ -476,7 +511,7 @@ func TestWriterImpl_WaitInit(t *testing.T) {
 			LastSeqNumRequested: true,
 		})
 
-		initData, err := w.WaitInit(context.Background())
+		initData, err := w.WaitInitInfo(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, expectedInitData, initData)
 
@@ -484,7 +519,7 @@ func TestWriterImpl_WaitInit(t *testing.T) {
 		require.NoError(t, err)
 
 		// one more run is needed to check idempotency
-		anotherInitData, err := w.WaitInit(context.Background())
+		anotherInitData, err := w.WaitInitInfo(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, initData, anotherInitData)
 
@@ -501,7 +536,7 @@ func TestWriterImpl_WaitInit(t *testing.T) {
 			cancel()
 		}()
 
-		_, err := w.WaitInit(ctx)
+		err := w.WaitInit(ctx)
 		require.ErrorIs(t, err, ctx.Err())
 	})
 
@@ -509,7 +544,7 @@ func TestWriterImpl_WaitInit(t *testing.T) {
 		w := newTestWriterStopped(WithAutoSetSeqNo(true))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := w.WaitInit(ctx)
+		err := w.WaitInit(ctx)
 		require.ErrorIs(t, err, ctx.Err())
 
 		w.onWriterChange(&SingleStreamWriter{})
@@ -525,7 +560,7 @@ func TestWriterImpl_WaitInit(t *testing.T) {
 			_ = w.close(ctx, testErr)
 		}()
 
-		_, err := w.WaitInit(ctx)
+		err := w.WaitInit(ctx)
 		require.ErrorIs(t, err, testErr)
 
 		w.onWriterChange(&SingleStreamWriter{})
@@ -555,6 +590,7 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 		}
 
 		initRequest := testCreateInitRequest(w)
+		strm.EXPECT().Endpoint().Return(nil).AnyTimes()
 		strm.EXPECT().Send(&initRequest)
 		strm.EXPECT().Recv().Return(nil, testErr)
 		strm.EXPECT().CloseSend()
@@ -581,6 +617,7 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 		isFirstConnection := true
 		newStream := func(name string) *MockRawTopicWriterStream {
 			strm := NewMockRawTopicWriterStream(mc)
+			strm.EXPECT().Endpoint().Return(nil).AnyTimes()
 			initReq := testCreateInitRequest(w)
 			if isFirstConnection {
 				isFirstConnection = false
@@ -612,10 +649,12 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 			})
 
 			strm.EXPECT().Recv().DoAndReturn(func() (rawtopicwriter.ServerMessage, error) {
-				xtest.WaitChannelClosed(t, streamClosed)
-				t.Logf("channel closed: %v", name)
-
-				return nil, errors.New("test stream closed")
+				select {
+				case <-streamClosed:
+					return nil, errors.New("test stream closed")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}).MaxTimes(1)
 
 			return strm
@@ -793,6 +832,22 @@ func TestWriterImpl_CloseWithFlush(t *testing.T) {
 	}
 }
 
+func TestWriterImpl_WriteAfterClose_ReturnsErrPublicWriterClosed(t *testing.T) {
+	ctx := context.Background()
+	w := newTestWriterStopped(WithAutoSetSeqNo(true))
+	w.firstConnectionHandled.Store(true)
+
+	terminalErr := errors.New("terminal stream error")
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = w.close(closeCtx, terminalErr)
+
+	err := w.Write(ctx, []PublicMessage{{Data: bytes.NewReader([]byte("msg"))}})
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrPublicWriterClosed)
+	require.ErrorIs(t, err, terminalErr)
+}
+
 func TestAllMessagesHasSameBufCodec(t *testing.T) {
 	t.Run("Empty", func(t *testing.T) {
 		require.True(t, allMessagesHasSameBufCodec(nil))
@@ -806,9 +861,9 @@ func TestAllMessagesHasSameBufCodec(t *testing.T) {
 		require.True(t, allMessagesHasSameBufCodec(newTestMessagesWithContent(1, 2, 3)))
 	})
 	t.Run("DifferCodecs", func(t *testing.T) {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			messages := newTestMessagesWithContent(1, 2, 3)
-			messages[i].bufCodec = rawtopiccommon.CodecGzip
+			messages[i].BufCodec = rawtopiccommon.CodecGzip
 			require.False(t, allMessagesHasSameBufCodec(messages))
 		}
 	})
@@ -904,7 +959,7 @@ func TestSplitMessagesByBufCodec(t *testing.T) {
 			var messages []messageWithDataContent
 			for index, codec := range test {
 				mess := newTestMessageWithDataContent(index)
-				mess.bufCodec = codec
+				mess.BufCodec = codec
 				messages = append(messages, mess)
 			}
 
@@ -916,7 +971,7 @@ func TestSplitMessagesByBufCodec(t *testing.T) {
 				require.Len(t, group, cap(group))
 				for _, mess := range group {
 					expectedNum++
-					require.Equal(t, test[int(expectedNum)], mess.bufCodec)
+					require.Equal(t, test[int(expectedNum)], mess.BufCodec)
 					mess.SeqNo = expectedNum
 				}
 			}
@@ -929,7 +984,7 @@ func TestSplitMessagesByBufCodec(t *testing.T) {
 func TestCalculateAllowedCodecs(t *testing.T) {
 	customCodecSupported := rawtopiccommon.Codec(rawtopiccommon.CodecCustomerFirst)
 	customCodecUnsupported := rawtopiccommon.Codec(rawtopiccommon.CodecCustomerFirst + 1)
-	encoders := NewMultiEncoder()
+	encoders := topicwritercommon.NewMultiEncoder()
 	encoders.AddEncoder(customCodecSupported, func(writer io.Writer) (io.WriteCloser, error) {
 		return nil, errors.New("test")
 	})
@@ -1042,7 +1097,7 @@ func TestWriterReconnector_WaitInit(t *testing.T) {
 					SupportedCodecs:       rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecRaw},
 				})
 			}()
-			_, err := env.writer.WaitInit(env.ctx)
+			err := env.writer.WaitInit(env.ctx)
 			require.NoError(t, err)
 		})
 	})
@@ -1061,7 +1116,7 @@ func TestWriterReconnector_WaitInit(t *testing.T) {
 				time.Sleep(time.Millisecond)
 				_ = env.writer.close(env.ctx, testErr)
 			}()
-			_, err := env.writer.WaitInit(env.ctx)
+			err := env.writer.WaitInit(env.ctx)
 			require.ErrorIs(t, err, testErr)
 		})
 	})
@@ -1079,7 +1134,7 @@ func TestWriterReconnector_WaitInit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(env.ctx, time.Millisecond)
 			defer cancel()
 
-			_, err := env.writer.WaitInit(ctx)
+			err := env.writer.WaitInit(ctx)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 		})
 	})
@@ -1091,15 +1146,6 @@ func newTestMessageWithDataContent(num int) messageWithDataContent {
 	return res
 }
 
-func newTestMessages(numbers ...int) []PublicMessage {
-	messages := make([]PublicMessage, len(numbers))
-	for i, num := range numbers {
-		messages[i].SeqNo = int64(num)
-	}
-
-	return messages
-}
-
 func newTestMessagesWithContent(numbers ...int) []messageWithDataContent {
 	messages := make([]messageWithDataContent, 0, len(numbers))
 	for _, num := range numbers {
@@ -1109,44 +1155,6 @@ func newTestMessagesWithContent(numbers ...int) []messageWithDataContent {
 	return messages
 }
 
-func newTestWriterStopped(opts ...PublicWriterOption) *WriterReconnector {
-	cfgOptions := append(defaultTestWriterOptions(), opts...)
-	cfg := NewWriterReconnectorConfig(cfgOptions...)
-	res := newWriterReconnectorStopped(cfg)
-
-	if cfg.AdditionalEncoders == nil {
-		res.encodersMap = testCommonEncoders
-	}
-
-	return res
-}
-
-func defaultTestWriterOptions() []PublicWriterOption {
-	return []PublicWriterOption{
-		WithProducerID("test-producer-id"),
-		WithTopic("test-topic"),
-		WithSessionMeta(map[string]string{"test-key": "test-val"}),
-		WithPartitioning(NewPartitioningWithMessageGroupID("test-message-group-id")),
-		WithAutoSetSeqNo(false),
-		WithWaitAckOnWrite(false),
-		WithCodec(rawtopiccommon.CodecRaw),
-		WithAutosetCreatedTime(false),
-	}
-}
-
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case _, existVal := <-ch:
-		if existVal {
-			panic("value, when not expected")
-		}
-
-		return true
-	default:
-		return false
-	}
-}
-
 type testEnv struct {
 	ctx                   context.Context //nolint:containedctx
 	stream                *MockRawTopicWriterStream
@@ -1154,7 +1162,7 @@ type testEnv struct {
 	sendFromServerChannel chan sendFromServerResponse
 	stopReadEvents        empty.Chan
 	partitionID           int64
-	connectCount          int64
+	connectCount          atomic.Int64
 }
 
 type testEnvOptions struct {
@@ -1183,7 +1191,7 @@ func newTestEnv(t testing.TB, options *testEnvOptions) *testEnv {
 			RawTopicWriterStream,
 			error,
 		) {
-			connectNum := atomic.AddInt64(&res.connectCount, 1)
+			connectNum := res.connectCount.Add(1)
 			if connectNum > 1 {
 				t.Fatalf("test: default env support most one connection")
 			}
@@ -1194,6 +1202,7 @@ func newTestEnv(t testing.TB, options *testEnvOptions) *testEnv {
 
 	res.writer = newWriterReconnectorStopped(NewWriterReconnectorConfig(writerOptions...))
 
+	res.stream.EXPECT().Endpoint().Return(nil).AnyTimes()
 	res.stream.EXPECT().Recv().DoAndReturn(res.receiveMessageHandler).AnyTimes()
 
 	req := testCreateInitRequest(res.writer)
@@ -1261,13 +1270,64 @@ func (e *testEnv) receiveMessageHandler() (rawtopicwriter.ServerMessage, error) 
 	}
 }
 
-type sendFromServerResponse struct {
-	msg rawtopicwriter.ServerMessage
-	err error
+func testCreateInitRequest(w *WriterReconnector) rawtopicwriter.InitRequest {
+	cfg := newSingleStreamWriterConfig(
+		w.cfg.WritersCommonConfig,
+		nil,
+		&w.queue,
+		w.encodersMap,
+		w.needReceiveLastSeqNo(),
+		w.writerInstanceID,
+		nil,
+	)
+
+	return newSingleStreamWriterStopped(context.Background(), cfg).createInitRequest()
 }
 
-func testCreateInitRequest(w *WriterReconnector) rawtopicwriter.InitRequest {
-	req := newSingleStreamWriterStopped(context.Background(), w.createWriterStreamConfig(nil)).createInitRequest()
+func TestWriterReconnector_CreateMessagesWithContent(t *testing.T) {
+	t.Run("ReportsSizes", func(t *testing.T) {
+		var done trace.TopicWriterCompressMessagesDoneInfo
+		tracer := &trace.Topic{
+			OnWriterCompressMessages: func(
+				trace.TopicWriterCompressMessagesStartInfo,
+			) func(trace.TopicWriterCompressMessagesDoneInfo) {
+				return func(info trace.TopicWriterCompressMessagesDoneInfo) {
+					done = info
+				}
+			},
+		}
+		w := newWriterReconnectorStopped(NewWriterReconnectorConfig(WithTrace(tracer)))
 
-	return req
+		const payload = "hello world"
+		res, err := w.createMessagesWithContent([]PublicMessage{{Data: bytes.NewReader([]byte(payload))}})
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+
+		require.NoError(t, done.Error)
+		require.Equal(t, len(payload), done.UncompressedSize)
+		require.Equal(t, len(payload), done.CompressedSize)
+	})
+
+	t.Run("ReportsErrorWithZeroSizes", func(t *testing.T) {
+		var done trace.TopicWriterCompressMessagesDoneInfo
+		tracer := &trace.Topic{
+			OnWriterCompressMessages: func(
+				trace.TopicWriterCompressMessagesStartInfo,
+			) func(trace.TopicWriterCompressMessagesDoneInfo) {
+				return func(info trace.TopicWriterCompressMessagesDoneInfo) {
+					done = info
+				}
+			},
+		}
+		w := newWriterReconnectorStopped(NewWriterReconnectorConfig(WithTrace(tracer)))
+
+		_, err := w.createMessagesWithContent(
+			[]PublicMessage{{Data: iotest.ErrReader(errors.New("read failed"))}},
+		)
+		require.Error(t, err)
+
+		require.Error(t, done.Error)
+		require.Zero(t, done.UncompressedSize)
+		require.Zero(t, done.CompressedSize)
+	})
 }

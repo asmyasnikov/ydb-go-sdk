@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
 
@@ -16,10 +15,10 @@ type scanStructSettings struct {
 }
 
 type StructScanner struct {
-	data *data
+	data *Data
 }
 
-func Struct(data *data) StructScanner {
+func Struct(data *Data) StructScanner {
 	return StructScanner{
 		data: data,
 	}
@@ -33,7 +32,7 @@ func fieldName(f reflect.StructField, tagName string) string { //nolint:gocritic
 	return f.Name
 }
 
-func (s StructScanner) ScanStruct(dst interface{}, opts ...ScanStructOption) (err error) {
+func (s StructScanner) ScanStruct(dst any, opts ...ScanStructOption) (err error) {
 	settings := scanStructSettings{
 		TagName:                       "sql",
 		AllowMissingColumnsFromSelect: false,
@@ -56,15 +55,15 @@ func (s StructScanner) ScanStruct(dst interface{}, opts ...ScanStructOption) (er
 	existingFields := make(map[string]struct{}, tt.NumField())
 	for i := 0; i < tt.NumField(); i++ {
 		name := fieldName(tt.Field(i), settings.TagName)
-		if name == "-" {
+		if name == "-" || !tt.Field(i).IsExported() { // reflect can not set unexported field
 			continue
 		}
 
-		v, err := s.data.seekByName(name)
+		index, err := s.data.columnIndex(name)
 		if err != nil {
 			missingColumns = append(missingColumns, name)
 		} else {
-			if err = value.CastTo(v, ptr.Elem().Field(i).Addr().Interface()); err != nil {
+			if err = s.data.scanByIndex(index, ptr.Elem().Field(i).Addr().Interface()); err != nil {
 				return xerrors.WithStackTrace(fmt.Errorf("scan error on struct field name '%s': %w", name, err))
 			}
 			existingFields[name] = struct{}{}

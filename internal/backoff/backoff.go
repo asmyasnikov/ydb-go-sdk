@@ -22,11 +22,11 @@ const (
 var (
 	Fast = New(
 		WithSlotDuration(fastSlot),
-		WithCeiling(6), //nolint:gomnd
+		WithCeiling(6), //nolint:mnd
 	)
 	Slow = New(
 		WithSlotDuration(slowSlot),
-		WithCeiling(6), //nolint:gomnd
+		WithCeiling(6), //nolint:mnd
 	)
 )
 
@@ -97,12 +97,7 @@ func New(opts ...option) logBackoff {
 
 // Delay returns mapping of i to Delay.
 func (b logBackoff) Delay(i int) time.Duration {
-	s := b.slotDuration
-	if s <= 0 {
-		s = time.Second
-	}
-	n := 1 << min(uint(i), max(1, b.ceiling))
-	d := s * time.Duration(n)
+	d := b.MaxDelay(i)
 	f := time.Duration(math.Min(1, math.Abs(b.jitterLimit)) * float64(d))
 	if f == d {
 		return f
@@ -111,18 +106,13 @@ func (b logBackoff) Delay(i int) time.Duration {
 	return f + time.Duration(b.r.Int64(int64(d-f)+1))
 }
 
-func min(a, b uint) uint {
-	if a < b {
-		return a
+// MaxDelay returns the maximum possible delay for an attempt, including jitter.
+func (b logBackoff) MaxDelay(i int) time.Duration {
+	s := b.slotDuration
+	if s <= 0 {
+		s = time.Second
 	}
+	n := 1 << min(uint(i), max(1, b.ceiling))
 
-	return b
-}
-
-func max(a, b uint) uint {
-	if a > b {
-		return a
-	}
-
-	return b
+	return s * time.Duration(n)
 }

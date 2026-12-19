@@ -5,10 +5,17 @@ import "github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 // DescribeOption type for options of describe method.
 type DescribeOption func(req *rawtopic.DescribeTopicRequest)
 
-// IncludePartitionStats additionally fetches DescribeTopicResult.PartitionInfo.PartitionSettings from server
+// IncludePartitionStats additionally fetches DescribeTopicResult.PartitionInfo.PartitioningSettings from server
 func IncludePartitionStats() DescribeOption {
 	return func(req *rawtopic.DescribeTopicRequest) {
 		req.IncludeStats = true
+	}
+}
+
+// IncludeLocation additionally fetches the node that hosts each partition.
+func IncludeLocation() DescribeOption {
+	return func(req *rawtopic.DescribeTopicRequest) {
+		req.IncludeLocation = true
 	}
 }
 

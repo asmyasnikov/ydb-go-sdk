@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Table_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Scheme"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
 	"google.golang.org/grpc"
@@ -25,11 +28,49 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
+	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
 	"github.com/ydb-platform/ydb-go-sdk/v3/testutil"
 )
+
+func TestSessionCancelsStreamOnFirstResponseError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		call func(*Session, context.Context) (result.StreamResult, error)
+	}{
+		{
+			name: "StreamReadTable",
+			call: func(s *Session, ctx context.Context) (result.StreamResult, error) {
+				return s.StreamReadTable(ctx, "/table")
+			},
+		},
+		{
+			name: "StreamExecuteScanQuery",
+			call: func(s *Session, ctx context.Context) (result.StreamResult, error) {
+				return s.StreamExecuteScanQuery(ctx, "SELECT 1", nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recvErr := errors.New("first response failed")
+			conn := &failingStreamConn{recvErr: recvErr}
+			session := &Session{
+				client: Ydb_Table_V1.NewTableServiceClient(conn),
+				config: config.New(),
+			}
+			ctx := t.Context()
+
+			res, err := tt.call(session, ctx)
+
+			require.ErrorIs(t, err, recvErr)
+			require.Nil(t, res)
+			require.ErrorIs(t, conn.ctx.Err(), context.Canceled)
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
 
 func TestSessionKeepAlive(t *testing.T) {
 	ctx, cancel := xcontext.WithCancel(context.Background())
@@ -44,10 +85,10 @@ func TestSessionKeepAlive(t *testing.T) {
 		cc: testutil.NewBalancer(
 			testutil.WithInvokeHandlers(
 				testutil.InvokeHandlers{
-					testutil.TableKeepAlive: func(interface{}) (proto.Message, error) {
+					testutil.TableKeepAlive: func(any) (proto.Message, error) {
 						return &Ydb_Table.KeepAliveResult{SessionStatus: status}, e
 					},
-					testutil.TableCreateSession: func(interface{}) (proto.Message, error) {
+					testutil.TableCreateSession: func(any) (proto.Message, error) {
 						return &Ydb_Table.CreateSessionResult{
 							SessionId: testutil.SessionID(),
 						}, nil
@@ -98,12 +139,12 @@ func TestSessionDescribeTable(t *testing.T) {
 		cc: testutil.NewBalancer(
 			testutil.WithInvokeHandlers(
 				testutil.InvokeHandlers{
-					testutil.TableCreateSession: func(interface{}) (proto.Message, error) {
+					testutil.TableCreateSession: func(any) (proto.Message, error) {
 						return &Ydb_Table.CreateSessionResult{
 							SessionId: testutil.SessionID(),
 						}, nil
 					},
-					testutil.TableDescribeTable: func(interface{}) (proto.Message, error) {
+					testutil.TableDescribeTable: func(any) (proto.Message, error) {
 						r := &Ydb_Table.DescribeTableResult{}
 						proto.Merge(r, result)
 
@@ -370,49 +411,50 @@ func TestSessionOperationModeOnExecuteDataQuery(t *testing.T) {
 			func(t *testing.T) {
 				for _, srcDst := range fromTo {
 					t.Run(srcDst.srcMode.String()+"->"+srcDst.dstMode.String(), func(t *testing.T) {
-						client := New(context.Background(), testutil.NewBalancer(
+						client, newErr := New(context.Background(), testutil.NewBalancer(
 							testutil.WithInvokeHandlers(
 								testutil.InvokeHandlers{
-									testutil.TableExecuteDataQuery: func(interface{}) (proto.Message, error) {
+									testutil.TableExecuteDataQuery: func(any) (proto.Message, error) {
 										return &Ydb_Table.ExecuteQueryResult{
 											TxMeta: &Ydb_Table.TransactionMeta{
 												Id: "",
 											},
 										}, nil
 									},
-									testutil.TableBeginTransaction: func(interface{}) (proto.Message, error) {
+									testutil.TableBeginTransaction: func(any) (proto.Message, error) {
 										return &Ydb_Table.BeginTransactionResult{
 											TxMeta: &Ydb_Table.TransactionMeta{
 												Id: "",
 											},
 										}, nil
 									},
-									testutil.TableExplainDataQuery: func(request interface{}) (result proto.Message, err error) {
+									testutil.TableExplainDataQuery: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.ExplainQueryResult{}, nil
 									},
-									testutil.TablePrepareDataQuery: func(request interface{}) (result proto.Message, err error) {
+									testutil.TablePrepareDataQuery: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.PrepareQueryResult{}, nil
 									},
-									testutil.TableCreateSession: func(interface{}) (proto.Message, error) {
+									testutil.TableCreateSession: func(any) (proto.Message, error) {
 										return &Ydb_Table.CreateSessionResult{
 											SessionId: testutil.SessionID(),
 										}, nil
 									},
-									testutil.TableDeleteSession: func(request interface{}) (result proto.Message, err error) {
+									testutil.TableDeleteSession: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.DeleteSessionResponse{}, nil
 									},
-									testutil.TableCommitTransaction: func(request interface{}) (result proto.Message, err error) {
+									testutil.TableCommitTransaction: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.CommitTransactionResult{}, nil
 									},
-									testutil.TableRollbackTransaction: func(request interface{}) (result proto.Message, err error) {
+									testutil.TableRollbackTransaction: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.RollbackTransactionResponse{}, nil
 									},
-									testutil.TableKeepAlive: func(request interface{}) (result proto.Message, err error) {
+									testutil.TableKeepAlive: func(request any) (result proto.Message, err error) {
 										return &Ydb_Table.KeepAliveResult{}, nil
 									},
 								},
 							),
 						), config.New())
+						require.NoError(t, newErr)
 						ctx, cancel := xcontext.WithTimeout(
 							context.Background(),
 							time.Second,
@@ -427,15 +469,15 @@ func TestSessionOperationModeOnExecuteDataQuery(t *testing.T) {
 }
 
 func TestCreateTableRegression(t *testing.T) {
-	client := New(context.Background(), testutil.NewBalancer(
+	client, newErr := New(context.Background(), testutil.NewBalancer(
 		testutil.WithInvokeHandlers(
 			testutil.InvokeHandlers{
-				testutil.TableCreateSession: func(request interface{}) (proto.Message, error) {
+				testutil.TableCreateSession: func(request any) (proto.Message, error) {
 					return &Ydb_Table.CreateSessionResult{
 						SessionId: "",
 					}, nil
 				},
-				testutil.TableCreateTable: func(act interface{}) (proto.Message, error) {
+				testutil.TableCreateTable: func(act any) (proto.Message, error) {
 					exp := &Ydb_Table.CreateTableRequest{
 						SessionId: "",
 						Path:      "episodes",
@@ -503,6 +545,7 @@ func TestCreateTableRegression(t *testing.T) {
 			},
 		),
 	), config.New(config.UseQuerySession(false)))
+	require.NoError(t, newErr)
 
 	ctx, cancel := xcontext.WithTimeout(
 		context.Background(),
@@ -526,15 +569,15 @@ func TestCreateTableRegression(t *testing.T) {
 }
 
 func TestDescribeTableRegression(t *testing.T) {
-	client := New(context.Background(), testutil.NewBalancer(
+	client, newErr := New(context.Background(), testutil.NewBalancer(
 		testutil.WithInvokeHandlers(
 			testutil.InvokeHandlers{
-				testutil.TableCreateSession: func(request interface{}) (proto.Message, error) {
+				testutil.TableCreateSession: func(request any) (proto.Message, error) {
 					return &Ydb_Table.CreateSessionResult{
 						SessionId: "",
 					}, nil
 				},
-				testutil.TableDescribeTable: func(act interface{}) (proto.Message, error) {
+				testutil.TableDescribeTable: func(act any) (proto.Message, error) {
 					return &Ydb_Table.DescribeTableResult{
 						Self: &Ydb_Scheme.Entry{
 							Name: "episodes",
@@ -594,6 +637,7 @@ func TestDescribeTableRegression(t *testing.T) {
 			},
 		),
 	), config.New(config.UseQuerySession(false)))
+	require.NoError(t, newErr)
 
 	ctx, cancel := xcontext.WithTimeout(
 		context.Background(),
@@ -920,6 +964,206 @@ func TestRenameTables(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestCloseTableSessionSendsDeleteOnDoneContext(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{
+			name: "live context",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+		},
+		{
+			name: "canceled context",
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return ctx, func() {}
+			},
+		},
+		{
+			name: "expired deadline",
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+
+				return ctx, cancel
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var deleted int
+			cc := testutil.NewBalancer(
+				testutil.WithInvokeHandlers(
+					testutil.InvokeHandlers{
+						testutil.TableDeleteSession: func(any) (proto.Message, error) {
+							deleted++
+
+							return &Ydb_Table.DeleteSessionResponse{}, nil
+						},
+					},
+				),
+			)
+
+			ctx, cancel := tt.ctx()
+			defer cancel()
+
+			// A done caller context must not prevent DeleteSession: the session id is
+			// known, and skipping the call leaves the session on the server until the
+			// server-side idle timeout expires.
+			require.NoError(t, closeTableSession(
+				Ydb_Table_V1.NewTableServiceClient(cc), config.New(), "test-session",
+			)(ctx))
+			require.Equal(t, 1, deleted)
+		})
+	}
+}
+
+type failingStreamConn struct {
+	grpc.ClientConnInterface
+
+	ctx     context.Context //nolint:containedctx
+	recvErr error
+}
+
+func (c *failingStreamConn) NewStream(
+	ctx context.Context, _ *grpc.StreamDesc, _ string, _ ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	c.ctx = ctx
+
+	return &testutil.ClientStream{
+		OnSendMsg:   func(any) error { return nil },
+		OnCloseSend: func() error { return nil },
+		OnRecvMsg:   func(any) error { return c.recvErr },
+	}, nil
+}
+
+func TestSessionExecuteWithIgnoreTruncated(t *testing.T) {
+	ctx := xtest.Context(t)
+	b := StubBuilder{
+		T: t,
+		cc: testutil.NewBalancer(
+			testutil.WithInvokeHandlers(
+				testutil.InvokeHandlers{
+					testutil.TableCreateSession: func(any) (proto.Message, error) {
+						return &Ydb_Table.CreateSessionResult{
+							SessionId: testutil.SessionID(),
+						}, nil
+					},
+					testutil.TablePrepareDataQuery: func(any) (proto.Message, error) {
+						return &Ydb_Table.PrepareQueryResult{}, nil
+					},
+					testutil.TableExecuteDataQuery: func(any) (proto.Message, error) {
+						return &Ydb_Table.ExecuteQueryResult{
+							TxMeta: &Ydb_Table.TransactionMeta{},
+							ResultSets: []*Ydb.ResultSet{{
+								Truncated: true,
+							}},
+						}, nil
+					},
+				},
+			),
+		),
+	}
+	s, err := b.createSession(ctx)
+	require.NoError(t, err)
+	stmt, err := s.Prepare(ctx, "SELECT 1")
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		execute func(opts ...options.ExecuteDataQueryOption) (result.Result, error)
+	}{
+		{
+			name: "Session",
+			execute: func(opts ...options.ExecuteDataQueryOption) (result.Result, error) {
+				_, res, err := s.Execute(ctx, table.DefaultTxControl(), "SELECT 1", nil, opts...)
+
+				return res, err
+			},
+		},
+		{
+			name: "Statement",
+			execute: func(opts ...options.ExecuteDataQueryOption) (result.Result, error) {
+				_, res, err := stmt.Execute(ctx, table.DefaultTxControl(), nil, opts...)
+
+				return res, err
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := tt.execute()
+			require.NoError(t, err)
+			require.True(t, res.NextResultSet(ctx))
+			require.ErrorIs(t, res.Err(), result.ErrTruncated)
+
+			res, err = tt.execute(options.WithIgnoreTruncated())
+			require.NoError(t, err)
+			require.True(t, res.NextResultSet(ctx))
+			require.NoError(t, res.Err())
+		})
+	}
+}
+
+type executeQueryClientStub struct {
+	Ydb_Query_V1.QueryServiceClient
+
+	request *Ydb_Query.ExecuteQueryRequest
+}
+
+func (c *executeQueryClientStub) ExecuteQuery(
+	_ context.Context, request *Ydb_Query.ExecuteQueryRequest, _ ...grpc.CallOption,
+) (Ydb_Query_V1.QueryService_ExecuteQueryClient, error) {
+	c.request = request
+
+	return executeQueryStreamStub{}, nil
+}
+
+type executeQueryStreamStub struct {
+	Ydb_Query_V1.QueryService_ExecuteQueryClient
+}
+
+func (executeQueryStreamStub) Recv() (*Ydb_Query.ExecuteQueryResponsePart, error) {
+	return nil, io.EOF
+}
+
+func TestSessionExecuteOverQueryClientWithCommit(t *testing.T) {
+	ctx := xtest.Context(t)
+	txControl := table.TxControl(table.BeginTx(table.WithSerializableReadWrite()))
+
+	for _, tt := range []struct {
+		name   string
+		opts   []options.ExecuteDataQueryOption
+		commit bool
+	}{
+		{
+			name:   "WithoutCommit",
+			commit: false,
+		},
+		{
+			name:   "WithCommit",
+			opts:   []options.ExecuteDataQueryOption{options.WithCommit()},
+			commit: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &executeQueryClientStub{}
+			s := &Session{
+				config:    config.New(),
+				dataQuery: queryClientExecutor{client: client},
+			}
+
+			_, _, err := s.Execute(ctx, txControl, "SELECT 1", nil, tt.opts...)
+			require.NoError(t, err)
+			require.NotNil(t, client.request)
+			require.NotNil(t, client.request.GetTxControl().GetBeginTx())
+			require.Equal(t, tt.commit, client.request.GetTxControl().GetCommitTx())
 		})
 	}
 }
