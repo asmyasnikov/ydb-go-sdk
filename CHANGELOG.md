@@ -1,4 +1,5 @@
-* Fixed retries getting stuck on the last active endpoints after all eligible endpoints were banned with `WithMaxConnections`.
+* Changed endpoint selection to sample twice with replacement and apply a five-second load penalty for gRPC `Unavailable` and retryable `ResourceExhausted` errors. Penalized endpoints remain available to `WithNodeID`.
+* Fixed retries getting stuck on the last active endpoints with `WithMaxConnections` by allowing retries to reach previously evicted endpoints when all eligible endpoints are banned.
 
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
