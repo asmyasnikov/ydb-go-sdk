@@ -1,5 +1,5 @@
-* Changed endpoint selection to sample twice with replacement and apply a five-second load penalty for gRPC `Unavailable` and retryable `ResourceExhausted` errors. Penalized endpoints remain available to `WithNodeID`.
-* Fixed retries getting stuck on the last active endpoints with `WithMaxConnections` by allowing retries to reach previously evicted endpoints when all eligible endpoints are banned.
+* Replaced endpoint bans with temporary penalties. The balancer prefers endpoints without penalties, including fallback locations. Penalties last five seconds after an RPC error, including retryable gRPC `ResourceExhausted`, and one minute after a Query `NodeShutdown` hint.
+* Deprecated `trace.Driver.OnConnBan` and `OnConnAllow`. The driver no longer emits either event. Removed the `driver.conn.banned` counter, ban and allow logs, and ban spans.
 
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
