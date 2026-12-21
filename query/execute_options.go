@@ -34,10 +34,14 @@ func WithParameters(parameters params.Parameters) ExecuteOption {
 	return options.WithParameters(parameters)
 }
 
+// WithTxControl sets the transaction control for a query.
+// To select an [Isolation], pass it directly to the query.
 func WithTxControl(txControl *tx.Control) ExecuteOption {
 	return options.WithTxControl(txControl)
 }
 
+// WithTxSettings configures [Client.DoTx] with existing transaction settings.
+// To select an [Isolation], pass it directly to [Client.DoTx].
 func WithTxSettings(txSettings tx.Settings) options.DoTxOption {
 	return options.WithTxSettings(txSettings)
 }

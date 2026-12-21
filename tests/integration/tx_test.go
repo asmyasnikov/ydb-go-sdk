@@ -216,22 +216,22 @@ func TestInteractiveTx(t *testing.T) {
 		}{
 			{
 				name:      "SerializableRW",
-				txControl: query.TxSettings(query.WithSerializableReadWrite()),
+				txControl: query.SerializableRW.TxSettings(),
 				valid:     true,
 			},
 			{
 				name:      "SnapshotRO",
-				txControl: query.TxSettings(query.WithSnapshotReadOnly()),
+				txControl: query.SnapshotRO.TxSettings(),
 				valid:     true,
 			},
 			{
 				name:      "OnlineRO",
-				txControl: query.TxSettings(query.WithOnlineReadOnly()),
+				txControl: query.OnlineRO.TxSettings(),
 				valid:     false,
 			},
 			{
 				name:      "StaleRO",
-				txControl: query.TxSettings(query.WithStaleReadOnly()),
+				txControl: query.StaleRO.TxSettings(),
 				valid:     false,
 			},
 		} {

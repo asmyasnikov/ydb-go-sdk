@@ -134,7 +134,7 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())))
+		}, query.WithIdempotent(), query.SerializableRW)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
@@ -168,7 +168,7 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly())))
+		}, query.WithIdempotent(), query.SnapshotRO)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
@@ -193,7 +193,7 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithOnlineReadOnly())))
+		}, query.WithIdempotent(), query.OnlineRO)
 		require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
 	})
 	t.Run("StaleReadOnly", func(t *testing.T) {
@@ -216,7 +216,7 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithStaleReadOnly())))
+		}, query.WithIdempotent(), query.StaleRO)
 		require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
 	})
 	t.Run("ErrOptionNotForTxExecute", func(t *testing.T) {
@@ -317,7 +317,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())))
+		}, query.WithIdempotent(), query.SerializableRW)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
@@ -353,7 +353,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly())))
+		}, query.WithIdempotent(), query.SnapshotRO)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
@@ -389,7 +389,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithOnlineReadOnly())))
+		}, query.WithIdempotent(), query.OnlineRO)
 		require.NoError(t, err)
 	})
 	t.Run("StaleReadOnly", func(t *testing.T) {
@@ -423,7 +423,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithStaleReadOnly())))
+		}, query.WithIdempotent(), query.StaleRO)
 		require.NoError(t, err)
 	})
 	t.Run("ErrOptionNotForTxExecute", func(t *testing.T) {

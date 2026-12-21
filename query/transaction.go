@@ -58,7 +58,8 @@ func CommitTx() tx.ControlOption {
 	return tx.CommitTx()
 }
 
-// TxControl makes transaction control from given options
+// TxControl makes transaction control from given options.
+// To select an [Isolation] for a standalone query, pass it directly to the query.
 func TxControl(opts ...tx.ControlOption) *TransactionControl {
 	return tx.NewControl(opts...)
 }
@@ -131,7 +132,8 @@ func SnapshotReadWriteTxControl(opts ...tx.ControlOption) *TransactionControl {
 	return tx.SnapshotReadWriteTxControl(opts...)
 }
 
-// TxSettings returns transaction settings
+// TxSettings returns transaction settings.
+// Pass an [Isolation] directly to [Client.DoTx] or use SnapshotRO.TxSettings() with [Session.Begin].
 func TxSettings(opts ...tx.SettingsOption) TransactionSettings {
 	return opts
 }

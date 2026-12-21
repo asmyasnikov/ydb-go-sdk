@@ -21,6 +21,20 @@ account for this when producing application side effects. See the
 [streaming query example](README.md#example) and
 [transaction example](examples/transaction/query).
 
+## Transaction isolation
+
+Choose the isolation level when you start the transaction.
+
+| Scope | Example |
+| --- | --- |
+| Read a snapshot in a single query | `client.QueryRow(ctx, stmt, query.SnapshotRO)` |
+| Share a snapshot across reads in a callback | `client.DoTx(ctx, op, query.SnapshotRO)` |
+| Begin a read-write transaction and manage its lifetime explicitly | `session.Begin(ctx, query.SnapshotRW.TxSettings())` |
+
+For a standalone query, an explicit level starts and commits a transaction in one call.
+Without one, the server chooses the mode. `DoTx` defaults to `query.SerializableRW`.
+Queries on an open transaction inherit its isolation level. Passing a level to them returns an error.
+
 ## Choosing a result format
 
 | Format and API | Recommended use | Costs and ownership |

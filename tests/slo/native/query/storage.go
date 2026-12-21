@@ -149,7 +149,7 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 						Param("$id").Uint64(id).
 						Build(),
 				),
-				query.WithTxControl(query.StaleReadOnlyTxControl()),
+				query.StaleRO,
 			)
 			if err != nil {
 				return err

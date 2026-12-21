@@ -108,6 +108,7 @@ func Example_queryRow() {
 	// Do retry operation on errors with best effort
 	row, err := db.Query().QueryRow(ctx, // context manage exiting from Do
 		`SELECT 42 as id, "my string" as myStr`,
+		query.SnapshotRO,
 		query.WithIdempotent(),
 	)
 	if err != nil {
