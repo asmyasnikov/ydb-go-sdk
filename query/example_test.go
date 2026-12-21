@@ -402,9 +402,7 @@ func Example_retryWithTx() {
 			return nil
 		},
 		query.WithIdempotent(),
-		query.WithTxSettings(query.TxSettings(
-			query.WithSnapshotReadOnly(),
-		)),
+		query.SnapshotRO,
 	)
 	if err != nil {
 		fmt.Printf("unexpected error: %v", err)
@@ -460,9 +458,7 @@ func Example_retryWithLazyTx() {
 			return nil
 		},
 		query.WithIdempotent(),
-		query.WithTxSettings(query.TxSettings(
-			query.WithSnapshotReadOnly(),
-		)),
+		query.SnapshotRO,
 	)
 	if err != nil {
 		fmt.Printf("unexpected error: %v", err)
