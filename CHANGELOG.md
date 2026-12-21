@@ -1,5 +1,3 @@
-* Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. Calls with a node pin can still reach that endpoint after this error. The endpoint stays available when this status reports an oversized message (including after decompression) or a C++ gRPC metadata size limit.
-
 ## v3.159.9
 * Fixed coordination session methods `CreateSemaphore`, `UpdateSemaphore`, `DeleteSemaphore`, `DescribeSemaphore` and `AcquireSemaphore`, which ignored the status of the server result and did not return an error when the operation failed
 * Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`
