@@ -55,7 +55,6 @@ type (
 		poolName       string
 		status         atomic.Uint32
 		onChangeStatus []func(status Status)
-		onNodeShutdown func(cause error)
 		cancelAttach   context.CancelFunc
 
 		registerCloseCancel func(context.CancelFunc) func()
@@ -190,7 +189,7 @@ func Open(
 	}()
 
 	response, err := client.CreateSession(
-		balancer.BanOnSessionCreate(ctx),
+		balancer.PenalizeOnSessionCreate(ctx),
 		&Ydb_Query.CreateSessionRequest{},
 	)
 	if err != nil {
@@ -254,15 +253,12 @@ func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
 	case msg.GetSessionShutdown() != nil:
 		return xerrors.WithStackTrace(errSessionShutdownHint)
 	case msg.GetNodeShutdown() != nil:
-		conn.Ban(attachStream.Context(), errNodeShutdownHint)
+		conn.Penalize(attachStream.Context(), conn.ErrNodeShutdown)
 
-		return xerrors.WithStackTrace(errNodeShutdownHint)
+		return xerrors.WithStackTrace(conn.ErrNodeShutdown)
 	}
 
 	core.cancelAttach = cancelAttach
-	core.onNodeShutdown = func(cause error) {
-		conn.Ban(attachStream.Context(), cause)
-	}
 
 	if markGoroutineWithLabelNodeIDForAttachStream {
 		pprof.Do(ctx, pprof.Labels(
@@ -302,7 +298,7 @@ func (core *sessionCore) listenAttachStream(attachStream Ydb_Query_V1.QueryServi
 			return
 		}
 		if msg.GetNodeShutdown() != nil {
-			core.onNodeShutdown(errNodeShutdownHint)
+			conn.Penalize(attachStream.Context(), conn.ErrNodeShutdown)
 			if !core.closed.Load() && core.poolName != "" && core.closedReported.CompareAndSwap(false, true) {
 				gtrace.QueryOnSessionClosed(core.Trace, core.poolName, "node_shutdown")
 			}

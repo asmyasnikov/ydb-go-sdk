@@ -1,3 +1,6 @@
+* Replaced endpoint bans with temporary penalties lasting five seconds after an RPC failure or one minute after a Query `NodeShutdown` hint. Retryable gRPC `ResourceExhausted` steers ordinary requests away from overloaded nodes while preserving `WithNodeID` affinity
+* Deprecated `trace.Driver.OnConnBan` and `OnConnAllow`. Removed both events, the `driver.conn.banned` counter, ban and allow logs, and ban spans
+
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
 
