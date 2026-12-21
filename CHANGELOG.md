@@ -1,6 +1,3 @@
-* Replaced endpoint bans with temporary penalties. The balancer prefers endpoints without penalties, including fallback locations. Penalties last five seconds after an RPC error, including retryable gRPC `ResourceExhausted`, and one minute after a Query `NodeShutdown` hint.
-* Deprecated `trace.Driver.OnConnBan` and `OnConnAllow`. The driver no longer emits either event. Removed the `driver.conn.banned` counter, ban and allow logs, and ban spans.
-
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
 
