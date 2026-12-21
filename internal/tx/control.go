@@ -205,9 +205,10 @@ func NewControl(opts ...ControlOption) *Control {
 }
 
 func WithCommit(ctrl *Control) *Control {
-	ctrl.commit = true
+	committed := *ctrl
+	committed.commit = true
 
-	return ctrl
+	return &committed
 }
 
 func NoTx() *Control {

@@ -576,16 +576,19 @@ func TestTransactionRejectsIsolation(t *testing.T) {
 
 func TestSessionRejectsIsolationWithTxID(t *testing.T) {
 	s := newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false)
-	control := query.WithTxControl(query.TxControl(query.WithTxID("active")))
+	txControl := query.TxControl(query.WithTxID("active"))
+	control := query.WithTxControl(txControl)
 	for _, opts := range [][]query.ExecuteOption{
 		{control, query.SerializableRW},
 		{query.SerializableRW, control},
+		{control, query.WithCommit(), query.SerializableRW},
 		{control, query.WithTxControl(query.SnapshotReadOnlyTxControl()), query.SerializableRW},
 	} {
 		err := s.Exec(t.Context(), "UPSERT INTO t (id) VALUES (1)", opts...)
 		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
 		_, err = s.QueryArrow(t.Context(), "SELECT 1", opts...)
 		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		require.False(t, txControl.Commit())
 	}
 }
 
