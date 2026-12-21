@@ -25,9 +25,18 @@ type (
 )
 
 // Isolation selects a transaction mode for Query Service.
-// Pass it directly to Client or Session queries to begin and commit in one call,
-// or to Client.DoTx to set the mode for the whole transaction.
-// For Session.Begin, use the level's TxSettings method.
+// Pass it to Exec, Query, QueryRow, QueryResultSet or Session.QueryArrow to begin
+// and commit in one call, or to [Client.DoTx] for the entire transaction.
+// For [Session.Begin], use the level's TxSettings method.
+// An isolation level cannot be combined with a transaction ID or used on an open transaction.
+//
+// [OnlineRO], [OnlineROWithInconsistentReads] and [StaleRO] do not support
+// a separate BeginTransaction RPC. Use them for standalone queries.
+// By default DoTx begins before the callback. [WithLazyTx] defers the start
+// until the first query.
+//
+// Only the named constants are valid. Using an unknown value as an option
+// or calling its TxSettings method panics.
 type Isolation = options.Isolation
 
 const (

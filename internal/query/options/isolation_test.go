@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 )
 
 func TestIsolationReuse(t *testing.T) {
@@ -27,4 +29,12 @@ func TestUnknownIsolation(t *testing.T) {
 	require.PanicsWithValue(t, "unknown transaction isolation", func() {
 		Isolation(-1).TxSettings()
 	})
+}
+
+func TestIsolationConflict(t *testing.T) {
+	control := WithTxControl(tx.NewControl(tx.WithTxID("active")))
+	require.False(t, ExecuteSettings(control).HasIsolation())
+	require.False(t, ExecuteSettings(SnapshotRO).HasIsolationConflict())
+	require.True(t, ExecuteSettings(control, SnapshotRO).HasIsolationConflict())
+	require.True(t, ExecuteSettings(SnapshotRO, control).HasIsolationConflict())
 }

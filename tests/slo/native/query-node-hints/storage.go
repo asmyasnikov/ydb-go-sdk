@@ -289,8 +289,10 @@ func (s *Storage) read(ctx context.Context, entryID generator.RowID) (
 						Param("$id").Uint64(entryID).
 						Build(),
 				),
-				query.SnapshotRO,
-			)
+				query.WithTxControl(query.TxControl(
+					query.BeginTx(query.WithSnapshotReadOnly()),
+					query.CommitTx(),
+				)))
 			if err != nil {
 				return err
 			}

@@ -309,9 +309,14 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 		filteredOpts = append(filteredOpts, opt)
 	}
 
-	return options.ExecuteSettings(append([]options.Execute{
+	settings := options.ExecuteSettings(append([]options.Execute{
 		options.WithTxControl(tx.txControl()),
-	}, filteredOpts...)...), nil
+	}, filteredOpts...)...)
+	if settings.HasIsolation() {
+		return nil, xerrors.WithStackTrace(ErrOptionNotForTxExecute)
+	}
+
+	return settings, nil
 }
 
 func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Execute) (_ query.Result, finalErr error) {

@@ -104,7 +104,8 @@ type (
 		// Pass an [Isolation] such as [SnapshotRO] to override the server-selected transaction mode.
 		QueryRow(ctx context.Context, sql string, opts ...ExecuteOption) (Row, error)
 
-		// ExecuteScript starts long executing script with polling results later
+		// ExecuteScript starts long executing script with polling results later.
+		// It returns an error if passed an [Isolation] option.
 		//
 		// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 		ExecuteScript(

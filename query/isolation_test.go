@@ -26,7 +26,7 @@ func TestIsolation(t *testing.T) {
 		settings := query.TxSettings(tt.mode)
 		control := query.TxControl(query.BeginTx(settings...), query.CommitTx())
 		execute := options.ExecuteSettings(tt.isolation)
-		require.True(t, execute.UserProvidedTxControl())
+		require.True(t, execute.HasIsolation())
 		require.True(t, proto.Equal(
 			control.ToYdbQueryTransactionControl(), execute.TxControl().ToYdbQueryTransactionControl(),
 		), "isolation %d", tt.isolation)

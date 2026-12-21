@@ -315,3 +315,9 @@ func TestIsBeginTxWithoutCommit(t *testing.T) {
 		require.False(t, ctrl.IsBeginTxWithoutCommit())
 	})
 }
+
+func TestHasTxID(t *testing.T) {
+	require.False(t, HasTxID(NoTx()))
+	require.False(t, HasTxID(SerializableReadWriteTxControl()))
+	require.True(t, HasTxID(NewControl(WithTxID("active"))))
+}

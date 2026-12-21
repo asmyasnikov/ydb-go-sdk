@@ -188,8 +188,13 @@ func (c *Client) ExecuteScript(
 	}
 	defer leave()
 
+	executeOpts := options.ExecuteSettings(opts...)
+	if executeOpts.HasIsolation() {
+		return nil, xerrors.WithStackTrace(errScriptIsolation)
+	}
+
 	settings := &executeScriptSettings{
-		executeSettings: options.ExecuteSettings(opts...),
+		executeSettings: executeOpts,
 		ttl:             ttl,
 		operationParams: operation.Params(
 			ctx,
@@ -473,13 +478,12 @@ func doTx(
 	return nil
 }
 
-// validateTxControl checks if user provided a TxControl with BeginTx but without CommitTx
 func validateTxControl(settings executeSettings) error {
-	if settings.UserProvidedTxControl() && settings.TxControl() != nil {
-		txControl, ok := settings.TxControl().(*tx.Control)
-		if ok && txControl.IsBeginTxWithoutCommit() {
-			return xerrors.WithStackTrace(query.ErrTxControlWithoutCommit)
-		}
+	if settings.HasIsolationConflict() {
+		return xerrors.WithStackTrace(query.ErrOptionNotForTxExecute)
+	}
+	if ctrl, ok := settings.TxControl().(*tx.Control); ok && ctrl.IsBeginTxWithoutCommit() {
+		return xerrors.WithStackTrace(query.ErrTxControlWithoutCommit)
 	}
 
 	return nil

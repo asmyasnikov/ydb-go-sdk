@@ -47,7 +47,8 @@ type (
 		commitTimestampCallback func(*querytimestamp.VirtualTimestamp)
 		callOptions             []grpc.CallOption
 		txControl               *tx.Control
-		userProvidedTxControl   bool // track if user explicitly provided TxControl
+		hasTxID                 bool
+		hasIsolation            bool
 		retryOptions            []retry.Option
 		issueCallback           func(issues []*Ydb_Issue.IssueMessage)
 		responsePartLimitBytes  int64
@@ -129,7 +130,7 @@ func (t txCommitOption) applyExecuteOption(s *executeSettings) {
 
 func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
 	s.txControl = (*tx.Control)(txControl)
-	s.userProvidedTxControl = true
+	s.hasTxID = s.hasTxID || tx.HasTxID(s.txControl)
 }
 
 func (txControl *txControlOption) thisOptionIsNotForExecuteOnTx() {}
@@ -245,8 +246,12 @@ func (s *executeSettings) ResponsePartPrefetch() int {
 	return s.responsePartPrefetch
 }
 
-func (s *executeSettings) UserProvidedTxControl() bool {
-	return s.userProvidedTxControl
+func (s *executeSettings) HasIsolation() bool {
+	return s.hasIsolation
+}
+
+func (s *executeSettings) HasIsolationConflict() bool {
+	return s.hasIsolation && s.hasTxID
 }
 
 type arrowOption struct {

@@ -105,6 +105,25 @@ func TestClient_DoTx_CallLevelTrace(t *testing.T) {
 	require.Equal(t, 1, onTxExecCalled, "call-level OnTxExec must be invoked inside DoTx")
 }
 
+func TestClient_DoTxSnapshotRO(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := NewMockQueryServiceClient(ctrl)
+	client.EXPECT().BeginTransaction(gomock.Any(), gomock.Cond(func(v any) bool {
+		req, ok := v.(*Ydb_Query.BeginTransactionRequest)
+
+		return ok && req.GetTxSettings().GetSnapshotReadOnly() != nil
+	})).Return(&Ydb_Query.BeginTransactionResponse{
+		TxMeta: &Ydb_Query.TransactionMeta{Id: "tx-1"},
+	}, nil)
+	stubDoTxExecuteQuery(t, ctrl, client)
+
+	c := testClientWithDriverTrace(t, client, &trace.Query{})
+	err := c.DoTx(t.Context(), func(ctx context.Context, tx query.TxActor) error {
+		return tx.Exec(ctx, "SELECT 1")
+	}, query.SnapshotRO, query.WithLazyTx(false))
+	require.NoError(t, err)
+}
+
 func TestClient_DoTx_ComposedTrace(t *testing.T) {
 	ctx := t.Context()
 	ctrl := gomock.NewController(t)

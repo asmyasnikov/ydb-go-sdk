@@ -260,9 +260,9 @@ func TestStatsMode(t *testing.T) {
 }
 
 func TestThisOptionIsNotForExecuteOnTx(t *testing.T) {
-	for _, opt := range []ExecuteNoTx{WithTxControl(tx.NewControl(tx.WithTxID("test"))), SnapshotRO} {
-		opt.thisOptionIsNotForExecuteOnTx()
-	}
+	txCtrl := (*txControlOption)(tx.NewControl(tx.WithTxID("test")))
+	// Should not panic
+	txCtrl.thisOptionIsNotForExecuteOnTx()
 }
 
 func TestWithResultFormatArrow(t *testing.T) {

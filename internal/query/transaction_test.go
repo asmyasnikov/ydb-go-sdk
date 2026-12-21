@@ -559,12 +559,34 @@ func TestTransactionOnBeforeCommitWithError(t *testing.T) {
 }
 
 func TestTransactionRejectsIsolation(t *testing.T) {
+	type wrapped struct{ query.ExecuteOption }
+
 	tx := &Transaction{
-		s:          SessionOverGrpcMock(fixenv.New(t)),
+		s:          newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
 		txSettings: query.SnapshotRO.TxSettings(),
 	}
-	_, err := tx.executeSettings(query.SnapshotRO)
-	require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	for _, id := range []string{baseTx.LazyTxID, "active"} {
+		tx.SetTxID(id)
+		for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SerializableRW}} {
+			err := tx.Exec(t.Context(), "SELECT 1", opt)
+			require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		}
+	}
+}
+
+func TestSessionRejectsIsolationWithTxID(t *testing.T) {
+	s := newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false)
+	control := query.WithTxControl(query.TxControl(query.WithTxID("active")))
+	for _, opts := range [][]query.ExecuteOption{
+		{control, query.SerializableRW},
+		{query.SerializableRW, control},
+		{control, query.WithTxControl(query.SnapshotReadOnlyTxControl()), query.SerializableRW},
+	} {
+		err := s.Exec(t.Context(), "UPSERT INTO t (id) VALUES (1)", opts...)
+		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		_, err = s.QueryArrow(t.Context(), "SELECT 1", opts...)
+		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+	}
 }
 
 func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
