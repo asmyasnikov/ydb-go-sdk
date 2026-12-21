@@ -1,6 +1,3 @@
-* Replaced endpoint bans with temporary penalties lasting five seconds after an RPC failure or one minute after a Query `NodeShutdown` hint. YDB `OVERLOADED` and retryable gRPC `ResourceExhausted` preserve `WithNodeID` affinity. If no healthy node is available, the balancer tries overloaded nodes first and rotates through all eligible nodes on further errors. Topic Direct Write can reconnect to the partition owner while its penalty is active
-* Deprecated `trace.Driver.OnConnBan` and `OnConnAllow`. Removed both events, the `driver.conn.banned` counter, ban and allow logs, and ban spans
-
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
 
