@@ -315,8 +315,8 @@ func (s *Session) Query(ctx context.Context, q string, opts ...options.Execute) 
 // [Apache Arrow]: https://arrow.apache.org/
 func (s *Session) QueryArrow(ctx context.Context, q string, opts ...options.Execute) (_ arrow.Result, finalErr error) {
 	settings := options.ExecuteSettings(opts...)
-	if settings.HasIsolationConflict() {
-		return nil, xerrors.WithStackTrace(query.ErrOptionNotForTxExecute)
+	if err := validateTxControl(settings); err != nil {
+		return nil, err
 	}
 
 	defer func() {

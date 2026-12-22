@@ -47,7 +47,7 @@ type (
 		commitTimestampCallback func(*querytimestamp.VirtualTimestamp)
 		callOptions             []grpc.CallOption
 		txControl               *tx.Control
-		hasTxID                 bool
+		txControlCount          int
 		hasIsolation            bool
 		retryOptions            []retry.Option
 		issueCallback           func(issues []*Ydb_Issue.IssueMessage)
@@ -129,8 +129,8 @@ func (t txCommitOption) applyExecuteOption(s *executeSettings) {
 }
 
 func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
+	s.txControlCount++
 	s.txControl = (*tx.Control)(txControl)
-	s.hasTxID = s.hasTxID || tx.HasTxID(s.txControl)
 }
 
 func (txControl *txControlOption) thisOptionIsNotForExecuteOnTx() {}
@@ -200,6 +200,9 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 	for _, opt := range opts {
 		if opt != nil {
 			opt.applyExecuteOption(&settings)
+			if settings.HasIsolationConflict() {
+				break
+			}
 		}
 	}
 
@@ -251,7 +254,7 @@ func (s *executeSettings) HasIsolation() bool {
 }
 
 func (s *executeSettings) HasIsolationConflict() bool {
-	return s.hasIsolation && s.hasTxID
+	return s.txControlCount > 1
 }
 
 type arrowOption struct {

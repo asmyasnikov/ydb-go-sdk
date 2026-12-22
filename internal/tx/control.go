@@ -161,15 +161,6 @@ func (id txIDTxControlOption) applyTableTxSelector(txControl *Ydb_Table.Transact
 	}
 }
 
-func HasTxID(ctrl *Control) bool {
-	if ctrl == nil {
-		return false
-	}
-	_, ok := ctrl.selector.(txIDTxControlOption)
-
-	return ok
-}
-
 func WithTx(t Identifier) txIDTxControlOption {
 	return txIDTxControlOption(t.ID())
 }

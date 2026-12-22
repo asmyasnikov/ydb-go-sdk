@@ -189,6 +189,9 @@ func (c *Client) ExecuteScript(
 	defer leave()
 
 	executeOpts := options.ExecuteSettings(opts...)
+	if executeOpts.HasIsolationConflict() {
+		return nil, xerrors.WithStackTrace(errMultipleTxOptions)
+	}
 	if executeOpts.HasIsolation() {
 		return nil, xerrors.WithStackTrace(errScriptIsolation)
 	}
@@ -480,7 +483,7 @@ func doTx(
 
 func validateTxControl(settings executeSettings) error {
 	if settings.HasIsolationConflict() {
-		return xerrors.WithStackTrace(query.ErrOptionNotForTxExecute)
+		return xerrors.WithStackTrace(errMultipleTxOptions)
 	}
 	if ctrl, ok := settings.TxControl().(*tx.Control); ok && ctrl.IsBeginTxWithoutCommit() {
 		return xerrors.WithStackTrace(query.ErrTxControlWithoutCommit)
@@ -749,6 +752,9 @@ func (c *Client) DoTx(ctx context.Context, op query.TxOperation, opts ...options
 		onDone(attempts, finalErr)
 	}()
 
+	if settings.HasIsolationConflict() {
+		return xerrors.WithStackTrace(errMultipleTxOptions)
+	}
 	if lazyTx := settings.LazyTx(); lazyTx != nil {
 		ctx = tx.WithLazyTx(ctx, *lazyTx)
 	}

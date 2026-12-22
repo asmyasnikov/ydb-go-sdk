@@ -66,4 +66,8 @@ func TestExecuteScriptRejectsIsolation(t *testing.T) {
 
 	_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, query.SnapshotRO)
 	require.ErrorIs(t, err, errScriptIsolation)
+
+	control := query.WithTxControl(query.ImplicitTxControl())
+	_, err = c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, control, control)
+	require.ErrorIs(t, err, errMultipleTxOptions)
 }

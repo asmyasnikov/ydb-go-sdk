@@ -28,7 +28,12 @@ type (
 // Pass it to Exec, Query, QueryRow, QueryResultSet or Session.QueryArrow to begin
 // and commit in one call, or to [Client.DoTx] for the entire transaction.
 // For [Session.Begin], use the level's TxSettings method.
-// An isolation level cannot be combined with a transaction ID or used on an open transaction.
+//
+// Choose the mode once per call, using an Isolation, [WithTxControl] or [WithTxSettings].
+// Repeating the same option or combining these options in any order returns an error.
+// A transaction ID and [ImplicitTxControl] also count as explicit choices.
+// [WithCommit] does not select a mode. Queries on an open transaction inherit
+// its isolation level and reject an Isolation option.
 //
 // [OnlineRO], [OnlineROWithInconsistentReads] and [StaleRO] do not support
 // a separate BeginTransaction RPC. Use them for standalone queries.
@@ -37,8 +42,15 @@ type (
 //
 // Only the named constants are valid. Using an unknown value as an option
 // or calling its TxSettings method panics.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+// The experimental designation will be removed in June 2027.
 type Isolation = options.Isolation
 
+// Isolation levels for Query Service.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+// The experimental designation will be removed in June 2027.
 const (
 	SerializableRW                = options.SerializableRW
 	StrictSerializableRW          = options.StrictSerializableRW

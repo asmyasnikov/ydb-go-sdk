@@ -37,4 +37,5 @@ func TestIsolationConflict(t *testing.T) {
 	require.False(t, ExecuteSettings(SnapshotRO).HasIsolationConflict())
 	require.True(t, ExecuteSettings(control, SnapshotRO).HasIsolationConflict())
 	require.True(t, ExecuteSettings(SnapshotRO, control).HasIsolationConflict())
+	require.True(t, ParseDoTxOpts(nil, SnapshotRO, WithTxSettings(nil)).HasIsolationConflict())
 }

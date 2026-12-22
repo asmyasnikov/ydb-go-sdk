@@ -38,9 +38,9 @@ func (iso Isolation) TxSettings() tx.Settings {
 
 func (iso Isolation) applyExecuteOption(s *executeSettings) {
 	s.hasIsolation = true
-	s.txControl = tx.NewControl(tx.BeginTx(iso.TxSettings()...), tx.CommitTx())
+	WithTxControl(tx.NewControl(tx.BeginTx(iso.TxSettings()...), tx.CommitTx())).applyExecuteOption(s)
 }
 
 func (iso Isolation) applyDoTxOption(s *doTxSettings) {
-	s.txSettings = iso.TxSettings()
+	WithTxSettings(iso.TxSettings()).applyDoTxOption(s)
 }

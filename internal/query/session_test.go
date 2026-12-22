@@ -512,6 +512,36 @@ func TestSessionClosedOnInitialArrowError(t *testing.T) {
 	})
 }
 
+func TestSessionQueryArrowTxControl(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := NewMockQueryServiceClient(ctrl)
+	s := newTestSessionWithClient("s", client, false)
+	txControl := query.WithTxControl(query.SerializableReadWriteTxControl())
+
+	r, err := s.QueryArrow(t.Context(), "SELECT 1", txControl)
+	require.ErrorIs(t, err, query.ErrTxControlWithoutCommit)
+	require.Nil(t, r)
+
+	stream := newExecuteQueryStreamMock(ctrl)
+	stream.EXPECT().Recv().Return(nil, io.EOF)
+	client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *Ydb_Query.ExecuteQueryRequest, _ ...grpc.CallOption) (
+			Ydb_Query_V1.QueryService_ExecuteQueryClient, error,
+		) {
+			require.NotNil(t, request.GetTxControl().GetBeginTx().GetSerializableReadWrite())
+			require.True(t, request.GetTxControl().GetCommitTx())
+
+			return stream, nil
+		},
+	)
+	r, err = s.QueryArrow(t.Context(), "SELECT 1", txControl, query.WithCommit())
+	require.NoError(t, err)
+	for _, partErr := range r.Parts(t.Context()) {
+		require.NoError(t, partErr)
+	}
+	require.NoError(t, r.Close(t.Context()))
+}
+
 func TestSessionClosedOnArrowStreamError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	stream := newExecuteQueryStreamMock(ctrl)

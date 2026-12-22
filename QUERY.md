@@ -34,7 +34,11 @@ Choose the isolation level when you start the transaction.
 For a standalone query, an explicit level starts and commits a transaction in one call.
 Without one, the server chooses the mode. `DoTx` defaults to `query.SerializableRW`.
 Queries on an open transaction inherit its isolation level. Passing a level to them returns an error.
-The SDK also rejects an isolation level combined with a transaction ID or passed to `ExecuteScript`.
+
+Choose the transaction mode only once per call. Passing two levels, two `WithTxControl` or
+`WithTxSettings` options, or mixing a level with either option returns an error even if the
+values match. An explicit `ImplicitTxControl()` or transaction ID counts as a choice.
+`WithCommit()` does not select a mode. `ExecuteScript` rejects isolation levels.
 
 Use `query.OnlineRO`, `query.OnlineROWithInconsistentReads` and `query.StaleRO` for standalone reads.
 YDB rejects these modes with `BAD_REQUEST` on a separate `BeginTransaction` request.

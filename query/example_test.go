@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
-	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
 
@@ -435,7 +434,6 @@ func Example_retryWithLazyTx() {
 			if err != nil {
 				return err // for auto-retry with driver
 			}
-			fmt.Printf("txID: expected %q, actual %q", baseTx.LazyTxID, tx.ID())
 			defer func() { _ = res.Close(ctx) }() // cleanup resources
 			// for loop with ResultSets available with Go version 1.23+
 			for rs, err := range res.ResultSets(ctx) {

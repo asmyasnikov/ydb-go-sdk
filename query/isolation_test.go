@@ -35,14 +35,15 @@ func TestIsolation(t *testing.T) {
 	}
 }
 
-func TestIsolationOptionOrder(t *testing.T) {
-	control := query.WithTxControl(query.StaleReadOnlyTxControl())
-	settings := query.WithTxSettings(query.TxSettings(query.WithSnapshotReadWrite()))
-
-	first := options.ExecuteSettings(control, query.SnapshotRO)
-	require.NotNil(t, first.TxControl().ToYdbQueryTransactionControl().GetBeginTx().GetSnapshotReadOnly())
-	second := options.ExecuteSettings(query.SnapshotRO, control)
-	require.NotNil(t, second.TxControl().ToYdbQueryTransactionControl().GetBeginTx().GetStaleReadOnly())
-	require.Equal(t, query.SnapshotRO.TxSettings(), options.ParseDoTxOpts(nil, settings, query.SnapshotRO).TxSettings())
-	require.Equal(t, query.SnapshotRW.TxSettings(), options.ParseDoTxOpts(nil, query.SnapshotRO, settings).TxSettings())
+func TestIsolationWithCommit(t *testing.T) {
+	for _, opts := range [][]query.ExecuteOption{
+		{query.SnapshotRO, query.WithCommit()},
+		{query.WithCommit(), query.SnapshotRO},
+	} {
+		settings := options.ExecuteSettings(opts...)
+		require.False(t, settings.HasIsolationConflict())
+		control := settings.TxControl().ToYdbQueryTransactionControl()
+		require.NotNil(t, control.GetBeginTx().GetSnapshotReadOnly())
+		require.True(t, control.GetCommitTx())
+	}
 }

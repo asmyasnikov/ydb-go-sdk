@@ -37,8 +37,9 @@ type (
 	doTxSettings struct {
 		doSettings
 
-		txSettings tx.Settings
-		lazyTx     *bool
+		txSettings      tx.Settings
+		txSettingsCount int
+		lazyTx          *bool
 	}
 
 	RetryOptionsOption []retry.Option
@@ -93,6 +94,10 @@ func (s *doTxSettings) TxSettings() tx.Settings {
 	return s.txSettings
 }
 
+func (s *doTxSettings) HasIsolationConflict() bool {
+	return s.txSettingsCount > 1
+}
+
 func (s *doTxSettings) LazyTx() *bool {
 	return s.lazyTx
 }
@@ -115,6 +120,7 @@ func (opts RetryOptionsOption) applyDoTxOption(s *doTxSettings) {
 }
 
 func (opt doTxSettingsOption) applyDoTxOption(opts *doTxSettings) {
+	opts.txSettingsCount++
 	opts.txSettings = opt.txSettings
 }
 
@@ -181,6 +187,9 @@ func ParseDoTxOpts(t *trace.Query, opts ...DoTxOption) (s *doTxSettings) {
 	for _, opt := range opts {
 		if opt != nil {
 			opt.applyDoTxOption(s)
+			if s.HasIsolationConflict() {
+				break
+			}
 		}
 	}
 

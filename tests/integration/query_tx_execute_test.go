@@ -238,13 +238,14 @@ func TestQueryTxExecute(t *testing.T) {
 
 func TestQueryLazyTxExecute(t *testing.T) {
 	scope := newScope(t)
+	driver := scope.DriverWithLogs(ydb.WithLazyTx(true))
 
 	var (
 		columnNames []string
 		columnTypes []string
 	)
 	t.Run("Default", func(t *testing.T) {
-		err := scope.DriverWithLogs(ydb.WithLazyTx(true)).Query().DoTx(
+		err := driver.Query().DoTx(
 			scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 				if tx.ID() != baseTx.LazyTxID {
 					return errors.New("transaction is not lazy")
@@ -287,7 +288,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("SerializableReadWrite", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -323,7 +324,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("SnapshotReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -359,7 +360,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("OnlineReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -393,7 +394,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.NoError(t, err)
 	})
 	t.Run("StaleReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -427,7 +428,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.NoError(t, err)
 	})
 	t.Run("ErrOptionNotForTxExecute", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}

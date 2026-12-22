@@ -574,21 +574,57 @@ func TestTransactionRejectsIsolation(t *testing.T) {
 	}
 }
 
-func TestSessionRejectsIsolationWithTxID(t *testing.T) {
+func TestSessionRejectsMultipleTxOptions(t *testing.T) {
 	s := newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false)
+	implicit := query.WithTxControl(query.ImplicitTxControl())
+	control := query.WithTxControl(query.StaleReadOnlyTxControl())
 	txControl := query.TxControl(query.WithTxID("active"))
-	control := query.WithTxControl(txControl)
+	withID := query.WithTxControl(txControl)
 	for _, opts := range [][]query.ExecuteOption{
-		{control, query.SerializableRW},
-		{query.SerializableRW, control},
-		{control, query.WithCommit(), query.SerializableRW},
-		{control, query.WithTxControl(query.SnapshotReadOnlyTxControl()), query.SerializableRW},
+		{query.SnapshotRO, query.SerializableRW},
+		{query.SerializableRW, query.SnapshotRO},
+		{query.SnapshotRO, query.SnapshotRO},
+		{query.SnapshotRO, implicit},
+		{implicit, query.SnapshotRO},
+		{control, query.SnapshotRO},
+		{query.SnapshotRO, control},
+		{control, implicit},
+		{control, control},
+		{withID, query.SerializableRW},
+		{query.SerializableRW, withID},
+		{withID, query.WithCommit(), query.SerializableRW},
+		{withID, control, query.SerializableRW},
+		{withID, implicit},
+		{query.SnapshotRO, query.WithTxControl(query.SerializableReadWriteTxControl()), query.WithCommit()},
 	} {
 		err := s.Exec(t.Context(), "UPSERT INTO t (id) VALUES (1)", opts...)
-		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		require.ErrorIs(t, err, errMultipleTxOptions)
 		_, err = s.QueryArrow(t.Context(), "SELECT 1", opts...)
-		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		require.ErrorIs(t, err, errMultipleTxOptions)
 		require.False(t, txControl.Commit())
+	}
+}
+
+func TestDoTxRejectsMultipleTxOptions(t *testing.T) {
+	c := testClientWithDriverTrace(t, NewMockQueryServiceClient(gomock.NewController(t)), &trace.Query{})
+	defer func() { _ = c.Close(t.Context()) }()
+
+	settings := query.WithTxSettings(query.SnapshotRW.TxSettings())
+	for _, opts := range [][]query.DoTxOption{
+		{query.SnapshotRO, query.SerializableRW},
+		{query.SerializableRW, query.SnapshotRO},
+		{query.SnapshotRO, query.SnapshotRO},
+		{settings, query.SnapshotRO},
+		{query.SnapshotRO, settings},
+		{settings, settings},
+		{settings, query.WithTxSettings(nil)},
+	} {
+		err := c.DoTx(t.Context(), func(context.Context, query.TxActor) error {
+			t.Fatal("unexpected transaction callback")
+
+			return nil
+		}, opts...)
+		require.ErrorIs(t, err, errMultipleTxOptions)
 	}
 }
 
@@ -616,6 +652,9 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 		require.NotNil(t, actualControl)
 		require.NotNil(t, actualControl.GetBeginTx(), "Expected BeginTx selector for lazy transaction")
 		require.Empty(t, actualControl.GetTxId(), "Expected no TxID for lazy transaction")
+
+		_, err = tx.executeSettings(options.WithTxControl(txControl), options.WithTxControl(txControl))
+		require.ErrorIs(t, err, ErrOptionNotForTxExecute)
 	})
 
 	t.Run("DifferentTxControlWithLazyTx", func(t *testing.T) {

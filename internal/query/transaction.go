@@ -279,6 +279,7 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettings, finalErr error) {
 	opts = tx.s.withDefaultExecuteOptions(opts...)
 	filteredOpts := make([]options.Execute, 0, len(opts))
+	var matchedTxControl bool
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
@@ -295,7 +296,8 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 				// not against the current txControl() which may use TxID
 				expectedControl := baseTx.NewControl(baseTx.BeginTx(tx.txSettings...))
 
-				if providedControl.Equal(expectedControl) {
+				if !matchedTxControl && providedControl.Equal(expectedControl) {
+					matchedTxControl = true
 					// Matching TxControl - skip it and continue (don't add to filteredOpts)
 					continue
 				}
@@ -312,7 +314,7 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 	settings := options.ExecuteSettings(append([]options.Execute{
 		options.WithTxControl(tx.txControl()),
 	}, filteredOpts...)...)
-	if settings.HasIsolation() {
+	if settings.HasIsolationConflict() {
 		return nil, xerrors.WithStackTrace(ErrOptionNotForTxExecute)
 	}
 
